@@ -1,0 +1,1610 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Akhmfz
+//
+// Contains a port of the octave/frame calculation from EarnForex "Murrey Math Line X":
+//   https://github.com/EarnForex/Murrey-Math-Line-X (Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0)
+//   Original algorithm: Vladislav Goshkov (2004). EarnForex modifications (2024).
+//   Changes by Akhmfz: rewritten in Pine Script v6, completed candles only, validity checks,
+//   +-3/8 levels, and a fractal branch for prices above 250000.
+//
+//@version=6
+// Murrey Math Visual v2.12.0
+// Chart-only research tool. It places no orders, and its plotted entry/SL/TP are planned levels, not fills.
+// The supply/demand rule has no proven trading edge. Not financial advice.
+
+indicator(
+     title = "Murrey Math Visual v2.12.0",
+     shorttitle = "MML Visual 2.12.0",
+     overlay = true,
+     max_lines_count = 250,
+     max_labels_count = 150,
+     max_boxes_count = 30
+     )
+
+//=============================================================================
+// INPUTS
+//=============================================================================
+string G_MML = "01. Murrey Math calculation"
+int mmlPeriod = input.int(64, "Lookback period", minval = 8, maxval = 2000, group = G_MML,
+     tooltip = "Completed candles in the source timeframe used for the high/low range. The current candle is excluded.")
+string mmlTf = input.timeframe("", "Grid timeframe", group = G_MML,
+     tooltip = "Blank uses chart timeframe. If grid TF is below chart TF, it falls back to chart TF. ATR, EMA, ADX, candles and statistics use chart timeframe.")
+string frameMode = input.string("Rolling (legacy)", "Frame mode", options = ["Rolling (legacy)", "Anchored", "Hybrid"], group = G_MML,
+     tooltip = "Rolling preserves v2.8. Anchored locks the grid for Lookback period source bars and then re-anchors. Hybrid does the same but also re-anchors after a completed source candle closes beyond +/-2/8.")
+int minGridAge = input.int(1, "Min grid age (bars)", minval = 0, maxval = 50, group = G_MML,
+     tooltip = "Ignore signals until the grid has been unchanged for this many chart bars.")
+
+string G_VIS = "02. Chart display"
+bool showExtensions = input.bool(true, "Show -2/8, -1/8, +1/8, +2/8", group = G_VIS)
+bool show3_8 = input.bool(true, "Show -3/8 and +3/8 (imminent reversal)", group = G_VIS)
+bool showMinor = input.bool(true, "Show 1/8 and 7/8", group = G_VIS)
+bool showRangeFill = input.bool(true, "Shade 3/8 - 5/8 range", group = G_VIS)
+int lineBars = input.int(180, "Line start (bars back)", minval = 10, maxval = 1000, group = G_VIS)
+int labelOffset = input.int(8, "Label offset (bars right)", minval = 0, maxval = 50, group = G_VIS)
+bool showStops = input.bool(false, "Show last setup entry / SL / TP", group = G_VIS)
+bool showNames = input.bool(false, "Level names on labels", group = G_VIS)
+bool showProb = input.bool(false, "Rejection % on labels", group = G_VIS)
+bool showDashboard = input.bool(false, "Dashboard", group = G_VIS)
+bool keepPriorFrames = input.bool(true, "Keep prior anchored frames", group = G_VIS,
+     tooltip = "Only applies to Anchored and Hybrid modes. Prior grids are drawn as faint, finite horizontal segments.")
+int maxPriorFrames = input.int(3, "Prior frames to retain", minval = 1, maxval = 5, group = G_VIS)
+int priorFrameOpacity = input.int(82, "Prior frame transparency", minval = 55, maxval = 95, group = G_VIS)
+string uiMode = input.string("Clean", "Display preset", options = ["Clean", "Standard", "Research", "Custom"], group = G_VIS,
+     tooltip = "Clean: chart only. Standard: compact dashboard. Research: full dashboard. Custom: dashboard switch and detail controls.")
+string G_UI = "02b. Layout and custom switches"
+string labelMode = input.string("Key levels only", "Level labels", options = ["All levels", "Key levels only", "None"], group = G_UI,
+     tooltip = "Key levels = 0/8, 2/8, 4/8, 6/8, 8/8. Lines are always drawn for every visible level.")
+string murreyLabelFormat = input.string("Compact", "Murrey label format", options = ["Compact", "Detailed"], group = G_UI,
+     tooltip = "Compact shows only the level and price. Detailed restores level descriptions and enabled statistics; hover labels for full details in either mode.")
+string dashDetail = input.string("Standard", "Dashboard detail (Custom mode)", options = ["Compact", "Standard", "Full"], group = G_UI)
+string posDash = input.string("Top right", "Dashboard position", options = ["Top left", "Top center", "Top right", "Middle left", "Middle right", "Bottom left", "Bottom center", "Bottom right"], group = G_UI)
+string tblSize = input.string("Small", "Table text size", options = ["Tiny", "Small", "Normal"], group = G_UI)
+string lblSize = input.string("Small", "Label text size", options = ["Tiny", "Small", "Normal"], group = G_UI)
+
+string G_SIG = "03. Signal logic"
+bool enableLong = input.bool(true, "Enable LONG", group = G_SIG)
+bool enableShort = input.bool(true, "Enable SHORT", group = G_SIG)
+bool useReversal = input.bool(true, "Setup A: Rejection reversal", group = G_SIG,
+     tooltip = "Long at 0/8 or 2/8, short at 8/8 or 6/8, with a rejection candle. Target 4/8.")
+string revLevels = input.string("Both", "Reversal levels", options = ["Both", "Extreme (0/8, 8/8)", "Pivot (2/8, 6/8)"], group = G_SIG)
+bool useTrend = input.bool(true, "Setup B: Trend pullback to 4/8", group = G_SIG)
+string trendTarget = input.string("6/8", "Trend setup target", options = ["6/8", "8/8"], group = G_SIG)
+bool useDiFilter = input.bool(false, "Trend setup: require DI+ > DI- (long) / DI- > DI+ (short)", group = G_SIG)
+
+string G_CAN = "04. Rejection candle"
+float wickMin = input.float(0.35, "Min rejection wick (fraction of range)", minval = 0.0, maxval = 0.9, step = 0.05, group = G_CAN)
+float wickBodyMult = input.float(1.0, "Min wick / body ratio", minval = 0.0, maxval = 10.0, step = 0.25, group = G_CAN)
+float closePosMin = input.float(0.65, "Min close position in candle (0.5-1)", minval = 0.5, maxval = 1.0, step = 0.05, group = G_CAN,
+     tooltip = "Bullish: close must be in the top part of the candle range. Bearish: mirrored.")
+float touchAtr = input.float(0.25, "Level touch tolerance (ATR)", minval = 0.0, maxval = 2.0, step = 0.05, group = G_CAN)
+float maxPenAtr = input.float(1.0, "Max penetration beyond level (ATR)", minval = 0.1, maxval = 5.0, step = 0.1, group = G_CAN,
+     tooltip = "Deeper than this = treated as a genuine break, not a rejection. Up to 0.25 ATR is labelled Shallow, beyond that Sweep.")
+
+string G_REG = "05. Regime / trend filter"
+bool useRegime = input.bool(true, "Use ADX regime filter", group = G_REG)
+int adxLen = input.int(14, "ADX length", minval = 2, maxval = 100, group = G_REG)
+float adxThr = input.float(22.0, "ADX threshold", minval = 5.0, maxval = 60.0, step = 1.0, group = G_REG)
+int emaLen = input.int(100, "Trend EMA length", minval = 2, maxval = 1000, group = G_REG)
+int emaSlopeBars = input.int(10, "EMA slope lookback", minval = 1, maxval = 100, group = G_REG)
+
+string G_RISK = "06. Signal risk model"
+int atrLen = input.int(14, "ATR length", minval = 1, maxval = 500, group = G_RISK)
+float stopBuf = input.float(0.25, "Stop buffer beyond wick (ATR)", minval = 0.0, maxval = 5.0, step = 0.05, group = G_RISK)
+float minStopAtr = input.float(0.8, "Min stop distance (ATR)", minval = 0.1, maxval = 10.0, step = 0.1, group = G_RISK)
+float maxStopAtr = input.float(3.0, "Max stop distance (ATR)", minval = 0.5, maxval = 20.0, step = 0.1, group = G_RISK)
+float minRR = input.float(1.5, "Min planned risk/reward", minval = 0.1, maxval = 20.0, step = 0.1, group = G_RISK)
+float entryTolAtr = input.float(0.15, "Entry retracement (ATR)", minval = 0.0, maxval = 2.0, step = 0.05, group = G_RISK,
+     tooltip = "Used only to draw a planned entry level; no order is submitted or filled.")
+string entryMode = input.string("Pullback limit", "Signal entry reference", options = ["Pullback limit", "Chase limit"], group = G_RISK,
+     tooltip = "Pullback: buy below / sell above the signal close. Chase: buy above / sell below. This changes the plotted reference, not an executed order.")
+
+string G_STAT = "07. Touch statistics"
+float probMoveAtr = input.float(1.0, "Reject / break distance (ATR)", minval = 0.2, maxval = 5.0, step = 0.1, group = G_STAT,
+     tooltip = "After a touch: REJECTION = price moves this far away on the side it came from; BREAK = price moves this far through the level. Symmetric, so rejection ~ break means no edge. Neither (or both in one bar) within the horizon = NEUTRAL.")
+int probHorizon = input.int(12, "Evaluation horizon (bars)", minval = 2, maxval = 200, group = G_STAT)
+int probMinN = input.int(30, "Min samples to display / use", minval = 5, maxval = 1000, group = G_STAT)
+string probFmt = input.string("Simple %", "Statistics format", options = ["Simple %", "Detailed"], group = G_STAT,
+     tooltip = "Simple %: rejection / (rejection + break); displays resolved and neutral counts separately. Detailed: R / B / N percentages and Wilson lower bound (LB) based only on resolved R+B events.")
+bool useProbFilter = input.bool(false, "Use pin-touch statistics as entry filter", group = G_STAT,
+     tooltip = "Require: resolved (rejection + break) samples >= min samples AND Wilson 95% lower bound of rejection rate >= the value below, for this level, approach direction and current regime. Uses only already-resolved events.")
+float minLB = input.float(50.0, "Min Wilson lower bound (%)", minval = 30.0, maxval = 90.0, step = 1.0, group = G_STAT)
+
+string G_REACT = "08. Reaction intelligence"
+float sweepPenAtr = input.float(0.10, "Minimum sweep penetration (ATR)", minval = 0.05, maxval = 1.0, step = 0.05, group = G_REACT,
+     tooltip = "A sweep must penetrate beyond a Murrey level by at least this ATR fraction, then close back across it. Maximum penetration is bounded by Max penetration (ATR) above.")
+int acceptanceCloses = input.int(2, "Acceptance closes", minval = 2, maxval = 5, group = G_REACT,
+     tooltip = "Consecutive confirmed closes beyond a Murrey level needed to register breakout acceptance.")
+float acceptanceBufferAtr = input.float(0.05, "Acceptance buffer (ATR)", minval = 0.0, maxval = 1.0, step = 0.05, group = G_REACT,
+     tooltip = "Each acceptance close must finish at least this ATR fraction beyond the level.")
+bool showReactionMarkers = input.bool(false, "Show sweep / acceptance markers", group = G_REACT)
+bool showReactionStats = input.bool(false, "Append reaction stats to level labels", group = G_REACT,
+     tooltip = "Adds compact Sweep-Reclaim and Acceptance outcome rates. Turn off to keep labels minimal.")
+
+string G_TEST = "09. Signal date filter"
+int startDate = input.time(timestamp("01 Jan 2018 00:00"), "Signal start date", group = G_TEST)
+int endDate = input.time(timestamp("31 Dec 2099 23:59"), "Signal end date", group = G_TEST)
+
+string G_STRUCT = "10. Structure & S&D (visual only)"
+bool showStructure = input.bool(false, "Show HH / HL / LH / LL", group = G_STRUCT)
+bool showBreaks = input.bool(false, "Show BOS / CHoCH", group = G_STRUCT,
+     tooltip = "OFF by default to keep the chart focused on Murrey, S&D, and FVG. Enable only when structure context is needed.")
+bool showSndZones = input.bool(true, "Show RBD / DBR / RBR / DBD zones", group = G_STRUCT)
+bool showSndConfluence = input.bool(true, "Show S&D Confluence score and grade", group = G_STRUCT,
+     tooltip = "Displays a 0-3 directional confluence score and LOW / MODERATE / HIGH grade. This is not a probability and never filters zone creation.")
+string sndLabelFormat = input.string("Compact", "S&D label format", options = ["Compact", "Detailed"], group = G_STRUCT,
+     tooltip = "Compact keeps type, freshness, confluence, and POI on the chart. Hover a zone label for its full price range and Murrey context.")
+bool showExternalLiquidity = input.bool(false, "Show external swing liquidity", group = G_STRUCT,
+     tooltip = "Shows the latest confirmed unswept swing high above price and swing low below price. Wick pierces mark levels swept.")
+bool nearestFreshSndOnly = input.bool(false, "Show nearest S&D zones only", group = G_STRUCT,
+     tooltip = "OFF by default: show all recent active structural zones (up to the configured retention per side). Turn on to focus on the nearest demand and supply POIs.")
+int sndRunLength = input.int(3, "Departure run length", minval = 2, maxval = 8, group = G_STRUCT)
+int sndHistory = input.int(5, "Keep recent zones per side", minval = 1, maxval = 10, group = G_STRUCT)
+bool showSndDiagnostics = input.bool(false, "Show S&D admission diagnostics", group = G_STRUCT, tooltip = "Displays cumulative counters on chart. Per-bar S&D test series are exported separately through TradingView Export chart data (Data Window plots); these series do not draw on the chart.")
+int structureLookback = input.int(5, "Swing structure length", minval = 2, maxval = 20, group = G_STRUCT)
+int structureLabelLimit = input.int(50, "Structure labels retained", minval = 10, maxval = 60, group = G_STRUCT)
+int sndLegIn = input.int(3, "S&D leg-in window (bars)", minval = 2, maxval = 12, group = G_STRUCT,
+     tooltip = "Bars before the base used to decide how price arrived: down leg = DBR / DBD, up leg = RBR / RBD.")
+float sndMinLegInAtr = input.float(0.25, "Minimum directional leg-in (ATR)", minval = 0.05, maxval = 2.0, step = 0.05, group = G_STRUCT,
+     tooltip = "Moves smaller than this fraction of base ATR are treated as neutral leg-in, not forced into reversal or continuation.")
+float sndImpulseAtr = input.float(1.3, "S&D min departure move (ATR)", minval = 0.5, maxval = 6.0, step = 0.1, group = G_STRUCT,
+     tooltip = "The departure must close at least this many ATR beyond the base body and outside the base range. Higher = fewer, stronger zones.")
+float sndMaxWidthAtr = input.float(2.5, "S&D max zone width (ATR)", minval = 0.5, maxval = 8.0, step = 0.1, group = G_STRUCT)
+bool sndMmlTag = input.bool(true, "Tag zones that overlap a Murrey level", group = G_STRUCT)
+bool sndShowPrice = input.bool(false, "Show zone price range in detailed tag", group = G_STRUCT)
+int sndTagBack = input.int(40, "Zone tag position (bars left of price)", minval = 5, maxval = 300, group = G_STRUCT)
+
+
+string G_FVG = "11. Fair Value Gaps"
+bool showFvg = input.bool(true, "Show FVG", group = G_FVG,
+     tooltip = "Show classic three-candle FVG zones detected on confirmed chart-timeframe bars only; no MTF detection.")
+float minGapAtr = input.float(0.10, "Minimum gap size (ATR)", minval = 0.0, maxval = 2.0, step = 0.05, group = G_FVG,
+     tooltip = "Minimum three-candle gap height as a multiple of chart-timeframe ATR.")
+int maxFvgPerSide = input.int(2, "Maximum active FVGs per side", minval = 1, maxval = 5, group = G_FVG,
+     tooltip = "Retain at most this many newest unfilled bullish and bearish FVG boxes per direction.")
+
+string G_SCREEN = "12. FVG quality screening"
+bool useQualityScreen = input.bool(true, "Screen FVG quality only", group = G_SCREEN,
+     tooltip = "Applies only to FVG creation: require directional displacement plus either key Murrey confluence or full continuation alignment. S&D structural zone creation is not gated by this setting.")
+
+//=============================================================================
+// EFFECTIVE DISPLAY SWITCHES (preset or Custom)
+//=============================================================================
+bool isCustom = uiMode == "Custom"
+bool effDash = isCustom ? showDashboard : uiMode != "Clean"
+string effDashDetail = isCustom ? dashDetail : uiMode == "Research" ? "Full" : uiMode == "Standard" ? "Standard" : "Compact"
+bool effNames = showNames
+bool effProb = showProb
+string tsz = tblSize == "Tiny" ? size.tiny : tblSize == "Normal" ? size.normal : size.small
+string lsz = lblSize == "Tiny" ? size.tiny : lblSize == "Normal" ? size.normal : size.small
+color tblBg = color.new(#101820, 18)
+
+//=============================================================================
+// MURREY MATH LINE X CALCULATION (faithful port; levels use completed candles only)
+//=============================================================================
+f_mml_levels(int _period) =>
+    float _v1 = ta.lowest(low[1], _period)
+    float _v2 = ta.highest(high[1], _period)
+    float _range = _v2 - _v1
+    float _fractal = na
+
+    if not na(_v2)
+        if _v2 > 250000
+            _fractal := 1000000.0
+        else if _v2 <= 250000 and _v2 > 25000
+            _fractal := 100000.0
+        else if _v2 <= 25000 and _v2 > 2500
+            _fractal := 10000.0
+        else if _v2 <= 2500 and _v2 > 250
+            _fractal := 1000.0
+        else if _v2 <= 250 and _v2 > 25
+            _fractal := 100.0
+        else if _v2 <= 25 and _v2 > 12.5
+            _fractal := 12.5
+        else if _v2 <= 12.5 and _v2 > 6.25
+            _fractal := 12.5
+        else if _v2 <= 6.25 and _v2 > 3.125
+            _fractal := 6.25
+        else if _v2 <= 3.125 and _v2 > 1.5625
+            _fractal := 3.125
+        else if _v2 <= 1.5625 and _v2 > 0.390625
+            _fractal := 1.5625
+        else if _v2 <= 0.390625 and _v2 > 0
+            _fractal := 0.1953125
+
+    float _m2 = na
+    float _m1 = na
+    float _m0 = na
+    float _m1p = na
+    float _m2p = na
+    float _m3 = na
+    float _m4 = na
+    float _m5 = na
+    float _m6 = na
+    float _m7 = na
+    float _m8 = na
+    float _p1 = na
+    float _p2 = na
+
+    bool _validInput = not na(_v1) and not na(_v2) and not na(_range) and _range > 0 and not na(_fractal) and _fractal > 0
+    if _validInput
+        float _sum = math.floor(math.log(_fractal / _range) / math.log(2.0))
+        float _octave = _fractal * math.pow(0.5, _sum)
+        bool _validOctave = not na(_octave) and _octave > 0
+
+        if _validOctave
+            float _mn = math.floor(_v1 / _octave) * _octave
+            float _mx = _mn + _octave > _v2 ? _mn + _octave : _mn + 2.0 * _octave
+            float _width = _mx - _mn
+
+            float _x2 = (_v1 >= (3.0 * _width / 16.0 + _mn) and _v2 <= (9.0 * _width / 16.0 + _mn)) ? _mn + _width / 2.0 : 0.0
+            float _x1 = (_v1 >= (_mn - _width / 8.0) and _v2 <= (5.0 * _width / 8.0 + _mn) and _x2 == 0.0) ? _mn + _width / 2.0 : 0.0
+            float _x4 = (_v1 >= (_mn + 7.0 * _width / 16.0) and _v2 <= (_mn + 13.0 * _width / 16.0)) ? _mn + 3.0 * _width / 4.0 : 0.0
+            float _x5 = (_v1 >= (_mn + 3.0 * _width / 8.0) and _v2 <= (_mn + 9.0 * _width / 8.0) and _x4 == 0.0) ? _mx : 0.0
+            float _x3 = (_v1 >= (_mn + _width / 8.0) and _v2 <= (_mn + 7.0 * _width / 8.0) and _x1 == 0.0 and _x2 == 0.0 and _x4 == 0.0 and _x5 == 0.0) ? _mn + 3.0 * _width / 4.0 : 0.0
+            float _x6 = (_x1 + _x2 + _x3 + _x4 + _x5) == 0.0 ? _mx : 0.0
+            float _finalH = _x1 + _x2 + _x3 + _x4 + _x5 + _x6
+
+            float _y1 = _x1 > 0.0 ? _mn : 0.0
+            float _y2 = _x2 > 0.0 ? _mn + _width / 4.0 : 0.0
+            float _y3 = _x3 > 0.0 ? _mn + _width / 4.0 : 0.0
+            float _y4 = _x4 > 0.0 ? _mn + _width / 2.0 : 0.0
+            float _y5 = _x5 > 0.0 ? _mn + _width / 2.0 : 0.0
+            float _y6 = (_finalH > 0.0 and (_y1 + _y2 + _y3 + _y4 + _y5) == 0.0) ? _mn : 0.0
+            float _finalL = _y1 + _y2 + _y3 + _y4 + _y5 + _y6
+
+            float _step = (_finalH - _finalL) / 8.0
+            if not na(_step) and _step > 0.0
+                _m2 := _finalL - 2.0 * _step
+                _m1 := _m2 + _step
+                _m0 := _m1 + _step
+                _m1p := _m0 + _step
+                _m2p := _m1p + _step
+                _m3 := _m2p + _step
+                _m4 := _m3 + _step
+                _m5 := _m4 + _step
+                _m6 := _m5 + _step
+                _m7 := _m6 + _step
+                _m8 := _m7 + _step
+                _p1 := _m8 + _step
+                _p2 := _p1 + _step
+
+    [_m2, _m1, _m0, _m1p, _m2p, _m3, _m4, _m5, _m6, _m7, _m8, _p1, _p2]
+
+float _chartSeconds = timeframe.in_seconds()
+float _sourceSeconds = mmlTf == "" ? _chartSeconds : timeframe.in_seconds(mmlTf)
+bool gridTfFallback = not na(_chartSeconds) and not na(_sourceSeconds) and _sourceSeconds < _chartSeconds
+string effectiveGridTf = gridTfFallback ? timeframe.period : (mmlTf == "" ? timeframe.period : mmlTf)
+
+// Stateful frame mode runs INSIDE the selected source timeframe. It updates only at
+// the source-timeframe boundary, using completed candles (the same no-lookahead basis
+// as f_mml_levels). Hybrid checks the last completed source candle against +/-2/8.
+f_mml_anchored_levels(int _period, bool _escape) =>
+    [_newM2, _newM1, _new0, _new1, _new2, _new3, _new4, _new5, _new6, _new7, _new8, _newP1, _newP2] = f_mml_levels(_period)
+    var float _aM2 = na
+    var float _aM1 = na
+    var float _a0 = na
+    var float _a1 = na
+    var float _a2 = na
+    var float _a3 = na
+    var float _a4 = na
+    var float _a5 = na
+    var float _a6 = na
+    var float _a7 = na
+    var float _a8 = na
+    var float _aP1 = na
+    var float _aP2 = na
+    var int _anchorBar = na
+    float _step = not na(_a0) and not na(_a8) ? (_a8 - _a0) / 8.0 : na
+    bool _due = na(_anchorBar) ? true : bar_index - _anchorBar >= _period
+    bool _escaped = _escape and not na(_step) and not na(close[1]) and (close[1] > _a8 + 2.0 * _step or close[1] < _a0 - 2.0 * _step)
+    if (_due or _escaped) and not na(_new0) and not na(_new8)
+        _aM2 := _newM2
+        _aM1 := _newM1
+        _a0 := _new0
+        _a1 := _new1
+        _a2 := _new2
+        _a3 := _new3
+        _a4 := _new4
+        _a5 := _new5
+        _a6 := _new6
+        _a7 := _new7
+        _a8 := _new8
+        _aP1 := _newP1
+        _aP2 := _newP2
+        _anchorBar := bar_index
+    [_aM2, _aM1, _a0, _a1, _a2, _a3, _a4, _a5, _a6, _a7, _a8, _aP1, _aP2]
+
+// Keep the legacy series intact; the selected mode chooses which source-TF grid drives the chart.
+[rMmlMinus2, rMmlMinus1, rMml0, rMml1, rMml2, rMml3, rMml4, rMml5, rMml6, rMml7, rMml8, rMmlPlus1, rMmlPlus2] = request.security(
+     syminfo.tickerid,
+     effectiveGridTf,
+     f_mml_levels(mmlPeriod),
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on
+     )
+[aMmlMinus2, aMmlMinus1, aMml0, aMml1, aMml2, aMml3, aMml4, aMml5, aMml6, aMml7, aMml8, aMmlPlus1, aMmlPlus2] = request.security(
+     syminfo.tickerid,
+     effectiveGridTf,
+     f_mml_anchored_levels(mmlPeriod, frameMode == "Hybrid"),
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on
+     )
+
+float mmlMinus2 = frameMode == "Rolling (legacy)" ? rMmlMinus2 : aMmlMinus2
+float mmlMinus1 = frameMode == "Rolling (legacy)" ? rMmlMinus1 : aMmlMinus1
+float mml0 = frameMode == "Rolling (legacy)" ? rMml0 : aMml0
+float mml1 = frameMode == "Rolling (legacy)" ? rMml1 : aMml1
+float mml2 = frameMode == "Rolling (legacy)" ? rMml2 : aMml2
+float mml3 = frameMode == "Rolling (legacy)" ? rMml3 : aMml3
+float mml4 = frameMode == "Rolling (legacy)" ? rMml4 : aMml4
+float mml5 = frameMode == "Rolling (legacy)" ? rMml5 : aMml5
+float mml6 = frameMode == "Rolling (legacy)" ? rMml6 : aMml6
+float mml7 = frameMode == "Rolling (legacy)" ? rMml7 : aMml7
+float mml8 = frameMode == "Rolling (legacy)" ? rMml8 : aMml8
+float mmlPlus1 = frameMode == "Rolling (legacy)" ? rMmlPlus1 : aMmlPlus1
+float mmlPlus2 = frameMode == "Rolling (legacy)" ? rMmlPlus2 : aMmlPlus2
+
+//=============================================================================
+// FILTERS (chart timeframe)
+//=============================================================================
+float atr = ta.atr(atrLen)
+float emaTrend = ta.ema(close, emaLen)
+[diPlus, diMinus, adx] = ta.dmi(adxLen, adxLen)
+
+bool hasMml = not na(mml0) and not na(mml1) and not na(mml2) and not na(mml3) and not na(mml4) and not na(mml5) and not na(mml6) and not na(mml7) and not na(mml8)
+bool inDateRange = time >= startDate and time <= endDate
+
+bool upTrend = close > emaTrend and emaTrend > emaTrend[emaSlopeBars]
+bool dnTrend = close < emaTrend and emaTrend < emaTrend[emaSlopeBars]
+bool regimeRev = not useRegime or adx < adxThr
+bool regimeTrend = not useRegime or adx >= adxThr
+int regNow = adx >= adxThr ? 1 : 0
+
+// Zone context: EMA trend with slope, plus the side of the 4/8 pivot on the active grid.
+// It only feeds the S&D score and the FVG quality screen; it never gates S&D zone creation.
+bool contextGridBull = hasMml and close > mml4
+bool contextGridBear = hasMml and close < mml4
+bool contextBullContinuation = upTrend and contextGridBull and adx >= adxThr
+bool contextBearContinuation = dnTrend and contextGridBear and adx >= adxThr
+
+bool gridChanged = mml0 != mml0[1] or mml8 != mml8[1]
+var int lastGridChange = 0
+if gridChanged
+    lastGridChange := bar_index
+int gridAge = bar_index - lastGridChange
+
+// Archive completed anchored frames as faint, finite segments. This is deliberately
+// disabled in Rolling mode because rolling extrema can reprice the grid frequently.
+var array<line> priorFrameLines = array.new<line>()
+var array<int> priorFrameSizes = array.new<int>()
+var int activeFrameStartBar = na
+var int activeFrameStartTime = na
+
+if hasMml and na(activeFrameStartBar)
+    activeFrameStartBar := bar_index
+    activeFrameStartTime := time
+
+if gridChanged
+    if frameMode != "Rolling (legacy)" and keepPriorFrames and not na(mml0[1]) and not na(mml8[1]) and not na(activeFrameStartTime) and not na(time[1]) and bar_index > activeFrameStartBar
+        float oldStep = (mml8[1] - mml0[1]) / 8.0
+        array<float> oldLevels = array.from(mmlMinus2[1] - oldStep, mmlMinus2[1], mmlMinus1[1], mml0[1], mml1[1], mml2[1], mml3[1], mml4[1], mml5[1], mml6[1], mml7[1], mml8[1], mmlPlus1[1], mmlPlus2[1], mmlPlus2[1] + oldStep)
+        array<color> oldColors = array.from(#35C99A, #FF7185, #9AA7B8, #62A8FF, #9AA7B8, #FF7185, #35C99A, #62A8FF, #35C99A, #FF7185, #9AA7B8, #62A8FF, #9AA7B8, #FF7185, #35C99A)
+        int createdLines = 0
+        for h = 0 to 14
+            bool oldThird = h == 0 or h == 14
+            bool oldExt = h == 1 or h == 2 or h == 12 or h == 13
+            bool oldMinor = h == 4 or h == 10
+            bool oldVisible = (not oldThird or show3_8) and (not oldExt or showExtensions) and (not oldMinor or showMinor)
+            if oldVisible and not na(oldLevels.get(h))
+                line oldLine = line.new(x1 = activeFrameStartTime, y1 = oldLevels.get(h), x2 = time[1], y2 = oldLevels.get(h), xloc = xloc.bar_time, extend = extend.none, color = color.new(oldColors.get(h), priorFrameOpacity), style = oldThird or oldExt ? line.style_dotted : (h == 4 or h == 6 or h == 8 or h == 10) ? line.style_dashed : line.style_solid, width = 1)
+                priorFrameLines.push(oldLine)
+                createdLines += 1
+        if createdLines > 0
+            priorFrameSizes.push(createdLines)
+            while priorFrameSizes.size() > maxPriorFrames
+                int removeCount = priorFrameSizes.shift()
+                for q = 0 to removeCount - 1
+                    line.delete(priorFrameLines.shift())
+    activeFrameStartBar := bar_index
+    activeFrameStartTime := time
+
+//=============================================================================
+// CANDLE / LEVEL RECOGNITION
+//=============================================================================
+float candleRange = high - low
+float body = math.abs(close - open)
+float lowerWick = math.min(open, close) - low
+float upperWick = high - math.max(open, close)
+float closePos = candleRange > 0 ? (close - low) / candleRange : 0.5
+bool bullPin = candleRange > 0 and close > open and lowerWick / candleRange >= wickMin and lowerWick >= wickBodyMult * body and closePos >= closePosMin
+bool bearPin = candleRange > 0 and close < open and upperWick / candleRange >= wickMin and upperWick >= wickBodyMult * body and closePos <= 1.0 - closePosMin
+float tol = atr * touchAtr
+float penMax = atr * maxPenAtr
+
+bool useExt = revLevels != "Pivot (2/8, 6/8)"
+bool usePiv = revLevels != "Extreme (0/8, 8/8)"
+bool touch0 = hasMml and useExt and low <= mml0 + tol and close > mml0 and mml0 - low <= penMax
+bool touch2 = hasMml and usePiv and low <= mml2 + tol and close > mml2 and mml2 - low <= penMax
+bool touch8 = hasMml and useExt and high >= mml8 - tol and close < mml8 and high - mml8 <= penMax
+bool touch6 = hasMml and usePiv and high >= mml6 - tol and close < mml6 and high - mml6 <= penMax
+
+//=============================================================================
+// REACTION INTELLIGENCE ENGINE (causal)
+// slot: 0:-2/8 1:-1/8 2:0/8 3:1/8 4:2/8 5:3/8 6:4/8 7:5/8 8:6/8 9:7/8 10:8/8 11:+1/8 12:+2/8
+// kind 0 = any touch; 1 = pin touch; 2 = half-step control; 3 = sweep + reclaim; 4 = breakout acceptance
+// dir: 0 = approached from above (support context); 1 = approached from below (resistance context)
+// For kinds 0-3, success means price resolves back to the approach side (rejection / reclaim).
+// For kind 4, success means continuation beyond the level (accepted breakout).
+//=============================================================================
+array<float> lvAll = array.from(mmlMinus2, mmlMinus1, mml0, mml1, mml2, mml3, mml4, mml5, mml6, mml7, mml8, mmlPlus1, mmlPlus2)
+
+var array<int> evSlot = array.new<int>()
+var array<int> evDir = array.new<int>()
+var array<float> evLvl = array.new<float>()
+var array<float> evRef = array.new<float>()
+var array<float> evAtr = array.new<float>()
+var array<int> evBar = array.new<int>()
+var array<int> evReg = array.new<int>()
+var array<int> evKind = array.new<int>()
+// 5 event kinds x 2 approach directions x 2 ADX regimes x 13 Murrey slots = 260 cells.
+var array<int> rejCnt = array.new<int>(260, 0)
+var array<int> brkCnt = array.new<int>(260, 0)
+var array<int> neuCnt = array.new<int>(260, 0)
+
+f_idx(int _kind, int _dirIdx, int _reg, int _slot) =>
+    ((_kind * 2 + _dirIdx) * 2 + _reg) * 13 + _slot
+
+f_wilsonLB(int _r, int _n) =>
+    float _lb = na
+    if _n > 0
+        float _z = 1.96
+        float _p = 1.0 * _r / _n
+        float _den = 1.0 + _z * _z / _n
+        float _ctr = _p + _z * _z / (2.0 * _n)
+        float _mar = _z * math.sqrt(_p * (1.0 - _p) / _n + _z * _z / (4.0 * _n * _n))
+        _lb := 100.0 * (_ctr - _mar) / _den
+    _lb
+
+f_probTxt(int _kind, int _dirIdx, int _reg, int _slot) =>
+    int _i = f_idx(_kind, _dirIdx, _reg, _slot)
+    int _r = rejCnt.get(_i)
+    int _b = brkCnt.get(_i)
+    int _u = neuCnt.get(_i)
+    int _t = _r + _b + _u
+    string _out = "n=" + str.tostring(_r + _b)
+    if _r + _b >= probMinN
+        float _lb = f_wilsonLB(_r, _r + _b)
+        if probFmt == "Detailed"
+            _out := "R" + str.tostring(100.0 * _r / _t, "#") + " B" + str.tostring(100.0 * _b / _t, "#") + " N" + str.tostring(100.0 * _u / _t, "#") + " n" + str.tostring(_t) + (na(_lb) ? "" : " LB" + str.tostring(_lb, "#"))
+        else
+            _out := "Rej " + str.tostring(100.0 * _r / math.max(_r + _b, 1), "#") + "% n" + str.tostring(_r + _b)
+    _out
+
+// Compact summary for event kind 3 (successful reclaim) or kind 4 (accepted continuation).
+f_reactionTxt(int _kind, int _dirIdx, int _reg, int _slot, string _tag) =>
+    int _i = f_idx(_kind, _dirIdx, _reg, _slot)
+    int _success = rejCnt.get(_i)
+    int _failed = brkCnt.get(_i)
+    int _neutral = neuCnt.get(_i)
+    int _resolved = _success + _failed
+    string _out = _tag + " n" + str.tostring(_resolved)
+    if _resolved >= probMinN
+        float _rate = 100.0 * _success / _resolved
+        float _lb = f_wilsonLB(_success, _resolved)
+        _out := _tag + " " + str.tostring(_rate, "#") + "% n" + str.tostring(_resolved)
+        if probFmt == "Detailed"
+            _out += " LB" + str.tostring(_lb, "#") + " N" + str.tostring(_neutral)
+    _out
+
+f_probOk(int _kind, int _dirIdx, int _slot) =>
+    int _i = f_idx(_kind, _dirIdx, regNow, _slot)
+    int _r = rejCnt.get(_i)
+    int _b = brkCnt.get(_i)
+    not useProbFilter or (_r + _b >= probMinN and f_wilsonLB(_r, _r + _b) >= minLB)
+
+f_sumRB(int _kind, int _reg, bool _wantRej) =>
+    int _tot = 0
+    for _d = 0 to 1
+        for _s = 1 to 11
+            int _i = f_idx(_kind, _d, _reg, _s)
+            _tot += _wantRej ? rejCnt.get(_i) : brkCnt.get(_i)
+    _tot
+
+f_hasPending(int _kind, int _slot, float _lvl) =>
+    bool _found = false
+    int _n = evSlot.size()
+    if _n > 0
+        for q = 0 to _n - 1
+            if evSlot.get(q) == _slot and evKind.get(q) == _kind and math.abs(evLvl.get(q) - _lvl) < syminfo.mintick
+                _found := true
+    _found
+
+f_addEvent(int _kind, int _slot, int _dir, float _lvl, float _refPrice) =>
+    evSlot.push(_slot)
+    evDir.push(_dir)
+    evLvl.push(_lvl)
+    evRef.push(_refPrice)
+    evAtr.push(atr)
+    evBar.push(bar_index)
+    evReg.push(regNow)
+    evKind.push(_kind)
+    true
+
+bool bullSweepAny = false
+bool bearSweepAny = false
+bool bullAcceptAny = false
+bool bearAcceptAny = false
+
+// Resolve events only on confirmed bars. Events registered below are evaluated starting next bar.
+if barstate.isconfirmed
+    int nEv = evSlot.size()
+    if nEv > 0
+        for k = nEv - 1 to 0
+            float evL = evLvl.get(k)
+            float mv = probMoveAtr * evAtr.get(k)
+            int evD = evDir.get(k)
+            int evK = evKind.get(k)
+            int outcome = 0
+            bool done = false
+            if evK == 4
+                // Acceptance success is measured from the event close; failure requires a close back across the level.
+                float evStart = evRef.get(k)
+                bool hitContinuation = evD == 1 ? low <= evStart - mv : high >= evStart + mv
+                bool failedAcceptance = evD == 1 ? close >= evL : close <= evL
+                if hitContinuation or failedAcceptance
+                    done := true
+                    if hitContinuation and not failedAcceptance
+                        outcome := 1
+                    else if failedAcceptance and not hitContinuation
+                        outcome := -1
+                    // Both in one candle = ambiguous, so keep neutral.
+            else
+                bool hitUp = high >= evL + mv
+                bool hitDn = low <= evL - mv
+                if hitUp or hitDn
+                    done := true
+                    if hitUp and not hitDn
+                        outcome := evD == 1 ? 1 : -1
+                    else if hitDn and not hitUp
+                        outcome := evD == 1 ? -1 : 1
+                    // Both thresholds trade through in one candle = ambiguous, so keep neutral.
+            if not done and bar_index - evBar.get(k) >= probHorizon
+                done := true
+            if done
+                int di = evD == 1 ? 0 : 1
+                int idx = f_idx(evK, di, evReg.get(k), evSlot.get(k))
+                if outcome == 1
+                    rejCnt.set(idx, rejCnt.get(idx) + 1)
+                else if outcome == -1
+                    brkCnt.set(idx, brkCnt.get(idx) + 1)
+                else
+                    neuCnt.set(idx, neuCnt.get(idx) + 1)
+                evSlot.remove(k)
+                evDir.remove(k)
+                evLvl.remove(k)
+                evRef.remove(k)
+                evAtr.remove(k)
+                evBar.remove(k)
+                evReg.remove(k)
+                evKind.remove(k)
+
+// Register touch, pin, control, sweep-reclaim and acceptance events on confirmed bars.
+float halfStep = (mml8 - mml0) / 16.0
+bool reactionGridReady = hasMml and atr > 0 and gridAge >= minGridAge and not na(close[1])
+if barstate.isconfirmed and reactionGridReady
+    bool acceptanceGridReady = gridAge >= math.max(minGridAge, acceptanceCloses)
+    for s = 0 to 12
+        float lvl = lvAll.get(s)
+        if not na(lvl)
+            // kind 0: any touch, classified by the side price approached from.
+            if high >= lvl - tol and low <= lvl + tol and not f_hasPending(0, s, lvl)
+                int d0 = close[1] > lvl ? 1 : close[1] < lvl ? -1 : 0
+                if d0 != 0
+                    f_addEvent(0, s, d0, lvl, lvl)
+
+            // kind 1: touch accompanied by the existing rejection-pin definition.
+            int d1 = 0
+            if bullPin and low <= lvl + tol and close > lvl and lvl - low <= penMax
+                d1 := 1
+            else if bearPin and high >= lvl - tol and close < lvl and high - lvl <= penMax
+                d1 := -1
+            if d1 != 0 and not f_hasPending(1, s, lvl)
+                f_addEvent(1, s, d1, lvl, lvl)
+
+            // kind 2: control event on the half-step shifted comparison grid.
+            if s >= 1 and s <= 11 and halfStep > 0
+                float lvlC = lvl + halfStep
+                if high >= lvlC - tol and low <= lvlC + tol and not f_hasPending(2, s, lvlC)
+                    int d2 = close[1] > lvlC ? 1 : close[1] < lvlC ? -1 : 0
+                    if d2 != 0
+                        f_addEvent(2, s, d2, lvlC, lvlC)
+
+            // kind 3: sweep through the level and reclaim it in the same confirmed candle.
+            bool bullSweep = close[1] > lvl and low <= lvl - atr * sweepPenAtr and close > lvl and (lvl - low) <= penMax
+            bool bearSweep = close[1] < lvl and high >= lvl + atr * sweepPenAtr and close < lvl and (high - lvl) <= penMax
+            if bullSweep and not f_hasPending(3, s, lvl)
+                f_addEvent(3, s, 1, lvl, lvl)
+                bullSweepAny := true
+            if bearSweep and not f_hasPending(3, s, lvl)
+                f_addEvent(3, s, -1, lvl, lvl)
+                bearSweepAny := true
+
+            // kind 4: breakout acceptance after N consecutive closes beyond the level.
+            // Continuation target is measured from this event close; failure is a close back across the level.
+            // Grid must have remained unchanged for the entire confirmation sequence.
+            if acceptanceGridReady and not f_hasPending(4, s, lvl)
+                bool acceptedBelow = close[acceptanceCloses] > lvl
+                bool acceptedAbove = close[acceptanceCloses] < lvl
+                for n = 0 to acceptanceCloses - 1
+                    bool barDataOk = not na(atr[n]) and atr[n] > 0
+                    acceptedBelow := acceptedBelow and barDataOk and close[n] < lvl - atr[n] * acceptanceBufferAtr
+                    acceptedAbove := acceptedAbove and barDataOk and close[n] > lvl + atr[n] * acceptanceBufferAtr
+                if acceptedBelow
+                    f_addEvent(4, s, 1, lvl, close)
+                    bearAcceptAny := true
+                if acceptedAbove
+                    f_addEvent(4, s, -1, lvl, close)
+                    bullAcceptAny := true
+
+//=============================================================================
+// SETUP DEFINITIONS
+//=============================================================================
+bool pOkLA = f_probOk(1, 0, touch0 ? 2 : 4)
+bool pOkSA = f_probOk(1, 1, touch8 ? 10 : 8)
+bool pOkBL = f_probOk(1, 0, 6)
+bool pOkBS = f_probOk(1, 1, 6)
+bool diLong = not useDiFilter or diPlus > diMinus
+bool diShort = not useDiFilter or diMinus > diPlus
+
+bool longRev = useReversal and regimeRev and pOkLA and bullPin and (touch0 or touch2)
+bool shortRev = useReversal and regimeRev and pOkSA and bearPin and (touch8 or touch6)
+float revLvlL = touch0 ? mml0 : mml2
+float revLvlS = touch8 ? mml8 : mml6
+
+bool rawBLong = hasMml and bullPin and low <= mml4 + tol and close > mml4 and close[1] > mml4 and mml4 - low <= penMax
+bool rawBShort = hasMml and bearPin and high >= mml4 - tol and close < mml4 and close[1] < mml4 and high - mml4 <= penMax
+bool pullLong = useTrend and upTrend and regimeTrend and diLong and pOkBL and rawBLong
+bool pullShort = useTrend and dnTrend and regimeTrend and diShort and pOkBS and rawBShort
+
+bool rawA = useReversal and hasMml and ((bullPin and (touch0 or touch2)) or (bearPin and (touch8 or touch6)))
+bool rawB = useTrend and (rawBLong or rawBShort)
+
+bool baseOk = barstate.isconfirmed and inDateRange and hasMml and atr > 0 and gridAge >= minGridAge
+bool candLA = baseOk and enableLong and longRev
+bool candLB = baseOk and enableLong and pullLong
+bool candSA = baseOk and enableShort and shortRev
+bool candSB = baseOk and enableShort and pullShort
+
+//=============================================================================
+// RISK MODEL (each setup validated independently, from the limit price)
+//=============================================================================
+float entryL = math.round_to_mintick(entryMode == "Pullback limit" ? close - atr * entryTolAtr : close + atr * entryTolAtr)
+float entryS = math.round_to_mintick(entryMode == "Pullback limit" ? close + atr * entryTolAtr : close - atr * entryTolAtr)
+
+float stopLA = na
+float tgtLA = na
+float stopLB = na
+float tgtLB = na
+float stopSA = na
+float tgtSA = na
+float stopSB = na
+float tgtSB = na
+
+if candLA
+    stopLA := math.min(math.min(low, revLvlL) - atr * stopBuf, entryL - atr * minStopAtr)
+    tgtLA := mml4
+if candLB
+    stopLB := math.min(math.min(low, mml4) - atr * stopBuf, entryL - atr * minStopAtr)
+    tgtLB := trendTarget == "8/8" ? mml8 : mml6
+if candSA
+    stopSA := math.max(math.max(high, revLvlS) + atr * stopBuf, entryS + atr * minStopAtr)
+    tgtSA := mml4
+if candSB
+    stopSB := math.max(math.max(high, mml4) + atr * stopBuf, entryS + atr * minStopAtr)
+    tgtSB := trendTarget == "8/8" ? mml0 : mml2
+
+f_okLong(float _e, float _s, float _t) =>
+    float _risk = _e - _s
+    float _rew = _t - _e
+    not na(_s) and not na(_t) and _risk > syminfo.mintick and _risk <= atr * maxStopAtr and _rew > 0 and _rew / _risk >= minRR
+
+f_okShort(float _e, float _s, float _t) =>
+    float _risk = _s - _e
+    float _rew = _e - _t
+    not na(_s) and not na(_t) and _risk > syminfo.mintick and _risk <= atr * maxStopAtr and _rew > 0 and _rew / _risk >= minRR
+
+bool validLA = candLA and f_okLong(entryL, stopLA, tgtLA)
+bool validLB = candLB and f_okLong(entryL, stopLB, tgtLB)
+bool validSA = candSA and f_okShort(entryS, stopSA, tgtSA)
+bool validSB = candSB and f_okShort(entryS, stopSB, tgtSB)
+
+// Priority only AFTER validation: A first if it passes, otherwise B.
+bool useLA = validLA
+bool useLB = validLB and not validLA
+bool useSA = validSA
+bool useSB = validSB and not validSA
+bool okLong = useLA or useLB
+bool okShort = useSA or useSB
+bool conflict = okLong and okShort
+
+float lStop = useLA ? stopLA : stopLB
+float lTgt = useLA ? tgtLA : tgtLB
+float sStop = useSA ? stopSA : stopSB
+float sTgt = useSA ? tgtSA : tgtSB
+
+bool placeLong = okLong and not conflict
+bool placeShort = okShort and not conflict
+
+float depthL = math.max(revLvlL - low, 0.0)
+float depthS = math.max(high - revLvlS, 0.0)
+string varL = depthL <= atr * 0.25 ? "Shallow" : "Sweep"
+string varS = depthS <= atr * 0.25 ? "Shallow" : "Sweep"
+
+//=============================================================================
+// SIGNAL MARKERS + LAST SETUP LEVELS (visual only; no simulated fills)
+//=============================================================================
+var float lastSignalEntry = na
+var float lastSignalStop = na
+var float lastSignalTarget = na
+var int lastSignalDir = 0
+var int lastSignalBar = na
+var string lastSignalName = "No signal yet"
+
+if barstate.isconfirmed and placeLong
+    lastSignalEntry := entryL
+    lastSignalStop := lStop
+    lastSignalTarget := lTgt
+    lastSignalDir := 1
+    lastSignalBar := bar_index
+    lastSignalName := useLA ? "LONG reversal" : "LONG trend pullback"
+
+if barstate.isconfirmed and placeShort
+    lastSignalEntry := entryS
+    lastSignalStop := sStop
+    lastSignalTarget := sTgt
+    lastSignalDir := -1
+    lastSignalBar := bar_index
+    lastSignalName := useSA ? "SHORT reversal" : "SHORT trend pullback"
+
+plot(showStops ? lastSignalEntry : na, "Last setup entry", color = color.new(#62A8FF, 8), linewidth = 1, style = plot.style_linebr)
+plot(showStops ? lastSignalStop : na, "Last setup SL", color = color.new(#FF7185, 5), linewidth = 1, style = plot.style_linebr)
+plot(showStops ? lastSignalTarget : na, "Last setup TP", color = color.new(#35C99A, 5), linewidth = 1, style = plot.style_linebr)
+
+plotshape(placeLong and useLA, "Long reversal", shape.triangleup, location.belowbar, #35C99A, size = size.tiny)
+plotshape(placeLong and useLB, "Long trend pullback", shape.diamond, location.belowbar, #62A8FF, size = size.tiny)
+plotshape(placeShort and useSA, "Short reversal", shape.triangledown, location.abovebar, #FF7185, size = size.tiny)
+plotshape(placeShort and useSB, "Short trend pullback", shape.diamond, location.abovebar, #C6A0FF, size = size.tiny)
+plotshape(showReactionMarkers and bullSweepAny, "Bullish sweep-reclaim", shape.triangleup, location.belowbar, #35C99A, size = size.tiny, text = "SW")
+plotshape(showReactionMarkers and bearSweepAny, "Bearish sweep-reclaim", shape.triangledown, location.abovebar, #FF7185, size = size.tiny, text = "SW")
+plotshape(showReactionMarkers and bullAcceptAny, "Bullish breakout acceptance", shape.circle, location.belowbar, #62A8FF, size = size.tiny, text = "AC")
+plotshape(showReactionMarkers and bearAcceptAny, "Bearish breakout acceptance", shape.circle, location.abovebar, #C6A0FF, size = size.tiny, text = "AC")
+
+alertcondition(placeLong, "MML Long setup", "Murrey Math LONG setup on {{ticker}} {{interval}}")
+alertcondition(placeShort, "MML Short setup", "Murrey Math SHORT setup on {{ticker}} {{interval}}")
+alertcondition(bullSweepAny, "Bullish MML sweep-reclaim", "Price swept below and reclaimed a Murrey level on {{ticker}} {{interval}}")
+alertcondition(bearSweepAny, "Bearish MML sweep-reclaim", "Price swept above and reclaimed below a Murrey level on {{ticker}} {{interval}}")
+alertcondition(bullAcceptAny, "Bullish MML breakout acceptance", "Price achieved consecutive closes above a Murrey level on {{ticker}} {{interval}}")
+alertcondition(bearAcceptAny, "Bearish MML breakout acceptance", "Price achieved consecutive closes below a Murrey level on {{ticker}} {{interval}}")
+
+// Level alerts follow the LuxAlgo-style ladder events. A test is not a reversal signal;
+// the dedicated LONG/SHORT setup alerts still require the indicator's own filters.
+bool gridStable = barstate.isconfirmed and hasMml and not gridChanged
+bool crossAbove48 = gridStable and close[1] <= mml4 and close > mml4
+bool crossBelow48 = gridStable and close[1] >= mml4 and close < mml4
+bool breakAbove88 = gridStable and close[1] <= mml8 and close > mml8
+bool breakBelow08 = gridStable and close[1] >= mml0 and close < mml0
+bool test68 = gridStable and high[1] < mml6 and high >= mml6
+bool test28 = gridStable and low[1] > mml2 and low <= mml2
+bool frameReanchored = barstate.isconfirmed and frameMode != "Rolling (legacy)" and gridChanged and not na(mml0[1])
+alertcondition(crossAbove48, "Cross Above 4/8", "Price crossed above the 4/8 major pivot on {{ticker}} {{interval}}")
+alertcondition(crossBelow48, "Cross Below 4/8", "Price crossed below the 4/8 major pivot on {{ticker}} {{interval}}")
+alertcondition(breakAbove88, "Close Above 8/8", "Price closed above 8/8 on {{ticker}} {{interval}}")
+alertcondition(breakBelow08, "Close Below 0/8", "Price closed below 0/8 on {{ticker}} {{interval}}")
+alertcondition(test68, "6/8 Reversal Test", "Price tested 6/8 from below on {{ticker}} {{interval}}")
+alertcondition(test28, "2/8 Reversal Test", "Price tested 2/8 from above on {{ticker}} {{interval}}")
+alertcondition(frameReanchored, "MML Frame Re-anchored", "Murrey Math frame re-anchored on {{ticker}} {{interval}}")
+
+//=============================================================================
+// MARKET STRUCTURE + SUPPLY / DEMAND ZONES (visual only, not an entry filter)
+// Zone = compact base candle + N-candle departure, classified by the leg that arrived at the base:
+//   DBR drop-base-rally (demand, reversal)    RBR rally-base-rally (demand, continuation)
+//   RBD rally-base-drop (supply, reversal)    DBD drop-base-drop  (supply, continuation)
+// Needs an impulsive departure (ATR), a bounded width and no overlap with a live zone of the same side.
+// FRESH = untouched since creation; TESTED xN = N separate visits. A confirmed close beyond the distal edge removes it.
+// POI = nearest active zone on the relevant side of price, fresh or tested. Candidate zones only, not evidence of institutional orders.
+//=============================================================================
+var array<box> znBox = array.new<box>()
+var array<label> znTag = array.new<label>()
+var array<int> znSide = array.new<int>()
+var array<bool> znFresh = array.new<bool>()
+var array<int> znTouch = array.new<int>()
+var array<int> znBar = array.new<int>()
+var array<string> znType = array.new<string>()
+var array<string> znMml = array.new<string>()
+var array<float> znTop = array.new<float>()
+var array<float> znBot = array.new<float>()
+var array<int> znQuality = array.new<int>()
+
+// Cumulative S&D diagnostics over the chart history currently processed.
+var int sndRawDemandTriggers = 0
+var int sndRawSupplyTriggers = 0
+var int sndBaseDepartureDemand = 0
+var int sndBaseDepartureSupply = 0
+var int sndWidthPassDemand = 0
+var int sndWidthPassSupply = 0
+var int sndRejectFreshDemand = 0
+var int sndRejectFreshSupply = 0
+var int sndRejectTestedDemand = 0
+var int sndRejectTestedSupply = 0
+var int sndSameBarInvalidatedDemand = 0
+var int sndSameBarInvalidatedSupply = 0
+var int sndAcceptedDemand = 0
+var int sndAcceptedSupply = 0
+var int sndFirstRetestDemand = 0
+var int sndFirstRetestSupply = 0
+var int sndInvalidatedDemand = 0
+var int sndInvalidatedSupply = 0
+
+// Zones invalidated on the current confirmed bar are remembered briefly so diagnostics
+// can identify candidates that overlap a zone which is no longer active after this bar.
+var array<int> invalidatedSideThisBar = array.new<int>()
+var array<float> invalidatedTopThisBar = array.new<float>()
+var array<float> invalidatedBotThisBar = array.new<float>()
+
+var array<label> structureLabels = array.new<label>()
+var array<line> structureLines = array.new<line>()
+array<string> mmlNames = array.from("-2/8", "-1/8", "0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8", "+1/8", "+2/8")
+
+f_zoneGrade(int _quality) =>
+    _quality <= 1 ? "LOW" : _quality == 2 ? "MODERATE" : "HIGH"
+
+f_zoneText(int _side, string _type, float _top, float _bot, bool _fresh, int _touches, string _mml, bool _poi, int _quality) =>
+    string _sideTag = _side == 1 ? "DEM" : "SUP"
+    string _state = _fresh ? "FRESH" : "TESTED" + (_touches > 1 ? " x" + str.tostring(_touches) : "")
+    string _s = sndLabelFormat == "Compact" ? _sideTag + " " + _type + "  ·  " + _state : (_side == 1 ? "DEMAND " : "SUPPLY ") + _type + "  ·  " + _state
+    if sndLabelFormat == "Detailed" and sndShowPrice
+        _s := _s + "  ·  " + str.tostring(_bot, format.mintick) + " - " + str.tostring(_top, format.mintick)
+    if showSndConfluence
+        string _score = str.tostring(_quality) + "/3 " + f_zoneGrade(_quality)
+        _s := _s + (sndLabelFormat == "Compact" ? "  ·  C " : "  ·  CONFLUENCE ") + _score
+    if sndLabelFormat == "Detailed" and _mml != ""
+        _s := _s + "  ·  @ " + _mml
+    if _poi
+        _s := _s + "  ·  POI"
+    _s
+
+f_zoneTooltip(int _side, string _type, float _top, float _bot, bool _fresh, int _touches, string _mml, bool _poi, int _quality) =>
+    string _sideName = _side == 1 ? "Demand" : "Supply"
+    string _state = _fresh ? "Fresh (untouched)" : "Tested " + str.tostring(_touches) + " visit(s)"
+    string _grade = f_zoneGrade(_quality)
+    _sideName + " " + _type + "\nPrice: " + str.tostring(_bot, format.mintick) + " - " + str.tostring(_top, format.mintick) +
+      "\nState: " + _state + "\nMurrey overlap: " + (_mml == "" ? "None" : _mml) +
+      "\nConfluence: " + str.tostring(_quality) + "/3 " + _grade + " (not a probability)" +
+      "\nPOI: " + (_poi ? "Yes — nearest active zone on this side" : "No")
+
+f_zoneRemove(int _i) =>
+    box.delete(znBox.get(_i))
+    label.delete(znTag.get(_i))
+    znBox.remove(_i)
+    znTag.remove(_i)
+    znSide.remove(_i)
+    znFresh.remove(_i)
+    znTouch.remove(_i)
+    znBar.remove(_i)
+    znType.remove(_i)
+    znMml.remove(_i)
+    znTop.remove(_i)
+    znBot.remove(_i)
+    znQuality.remove(_i)
+    true
+
+f_zoneOverlapClass(int _side, float _top, float _bot, bool _freshOnly) =>
+    bool _hit = false
+    int _n = znSide.size()
+    if _n > 0
+        for q = 0 to _n - 1
+            bool stateMatch = znFresh.get(q) == _freshOnly
+            if znSide.get(q) == _side and stateMatch and _bot <= znTop.get(q) and _top >= znBot.get(q)
+                _hit := true
+    _hit
+
+f_overlapsInvalidatedThisBar(int _side, float _top, float _bot) =>
+    bool _hit = false
+    int _n = invalidatedSideThisBar.size()
+    if _n > 0
+        for q = 0 to _n - 1
+            if invalidatedSideThisBar.get(q) == _side and _bot <= invalidatedTopThisBar.get(q) and _top >= invalidatedBotThisBar.get(q)
+                _hit := true
+    _hit
+
+f_trimSide(int _side) =>
+    int _cnt = 0
+    int _n = znSide.size()
+    if _n > 0
+        for q = 0 to _n - 1
+            if znSide.get(q) == _side
+                _cnt += 1
+        for q = _n - 1 to 0
+            if _cnt > sndHistory and znSide.get(q) == _side
+                f_zoneRemove(q)
+                _cnt -= 1
+    true
+
+f_zoneMml(float _top, float _bot) =>
+    string _s = ""
+    float _t = atr * touchAtr
+    if sndMmlTag and not na(_t)
+        for q = 0 to 12
+            float _lv = lvAll.get(q)
+            if _s == "" and not na(_lv) and _lv >= _bot - _t and _lv <= _top + _t
+                _s := mmlNames.get(q)
+    _s
+
+f_zoneKeyConfluence(float _top, float _bot) =>
+    float _tol = atr * touchAtr
+    bool _hit = not na(_tol) and (
+         (not na(mml0) and mml0 >= _bot - _tol and mml0 <= _top + _tol) or
+         (not na(mml2) and mml2 >= _bot - _tol and mml2 <= _top + _tol) or
+         (not na(mml4) and mml4 >= _bot - _tol and mml4 <= _top + _tol) or
+         (not na(mml6) and mml6 >= _bot - _tol and mml6 <= _top + _tol) or
+         (not na(mml8) and mml8 >= _bot - _tol and mml8 <= _top + _tol))
+    _hit
+
+f_zoneQuality(int _side, float _top, float _bot) =>
+    bool _bullSide = _side == 1
+    int _score = (f_zoneKeyConfluence(_top, _bot) ? 1 : 0) + (_bullSide ? (upTrend ? 1 : 0) : (dnTrend ? 1 : 0)) + (_bullSide ? (contextGridBull ? 1 : 0) : (contextGridBear ? 1 : 0))
+    _score
+
+// Chart-timeframe FVG zones; confirmed-bar creation only. Quality screening rejects small/random gaps.
+var array<box> fvgBoxes = array.new<box>()
+var array<int> fvgSides = array.new<int>()
+
+if not showFvg
+    if fvgBoxes.size() > 0
+        for i = fvgBoxes.size() - 1 to 0
+            box.delete(fvgBoxes.get(i))
+            fvgBoxes.remove(i)
+            fvgSides.remove(i)
+else if barstate.isconfirmed
+    if fvgBoxes.size() > 0
+        for i = fvgBoxes.size() - 1 to 0
+            box activeFvg = fvgBoxes.get(i)
+            int fvgSide = fvgSides.get(i)
+            bool filled = fvgSide == 1 ? low <= box.get_bottom(activeFvg) : high >= box.get_top(activeFvg)
+            if filled
+                box.delete(activeFvg)
+                fvgBoxes.remove(i)
+                fvgSides.remove(i)
+
+    bool bullFvgRaw = not na(high[2]) and low > high[2] and low - high[2] >= atr * minGapAtr
+    bool bearFvgRaw = not na(low[2]) and high < low[2] and low[2] - high >= atr * minGapAtr
+    bool bullFvgDisplacement = not na(atr[1]) and close[1] > open[1] and math.abs(close[1] - open[1]) >= atr[1] * 0.50
+    bool bearFvgDisplacement = not na(atr[1]) and close[1] < open[1] and math.abs(close[1] - open[1]) >= atr[1] * 0.50
+    bool bullFvgKey = bullFvgRaw and f_zoneKeyConfluence(low, high[2])
+    bool bearFvgKey = bearFvgRaw and f_zoneKeyConfluence(low[2], high)
+    bool bullFvgPass = not useQualityScreen or (bullFvgDisplacement and (bullFvgKey or contextBullContinuation))
+    bool bearFvgPass = not useQualityScreen or (bearFvgDisplacement and (bearFvgKey or contextBearContinuation))
+
+    if not na(atr) and atr > 0 and bullFvgRaw and bullFvgPass
+        box newBullFvg = box.new(left = bar_index - 2, top = low, right = bar_index + 1, bottom = high[2], xloc = xloc.bar_index, border_color = color.new(#6889B8, 42), border_width = 1, bgcolor = color.new(#6889B8, 84), extend = extend.right)
+        fvgBoxes.unshift(newBullFvg)
+        fvgSides.unshift(1)
+        int bullCount = 0
+        for i = 0 to fvgSides.size() - 1
+            if fvgSides.get(i) == 1
+                bullCount += 1
+        while bullCount > maxFvgPerSide
+            int oldestBull = -1
+            for i = fvgSides.size() - 1 to 0
+                if oldestBull < 0 and fvgSides.get(i) == 1
+                    oldestBull := i
+            if oldestBull >= 0
+                box.delete(fvgBoxes.get(oldestBull))
+                fvgBoxes.remove(oldestBull)
+                fvgSides.remove(oldestBull)
+                bullCount -= 1
+    if not na(atr) and atr > 0 and bearFvgRaw and bearFvgPass
+        box newBearFvg = box.new(left = bar_index - 2, top = low[2], right = bar_index + 1, bottom = high, xloc = xloc.bar_index, border_color = color.new(#8A75A8, 42), border_width = 1, bgcolor = color.new(#8A75A8, 84), extend = extend.right)
+        fvgBoxes.unshift(newBearFvg)
+        fvgSides.unshift(-1)
+        int bearCount = 0
+        for i = 0 to fvgSides.size() - 1
+            if fvgSides.get(i) == -1
+                bearCount += 1
+        while bearCount > maxFvgPerSide
+            int oldestBear = -1
+            for i = fvgSides.size() - 1 to 0
+                if oldestBear < 0 and fvgSides.get(i) == -1
+                    oldestBear := i
+            if oldestBear >= 0
+                box.delete(fvgBoxes.get(oldestBear))
+                fvgBoxes.remove(oldestBear)
+                fvgSides.remove(oldestBear)
+                bearCount -= 1
+
+f_structCol(string _t) =>
+    _t == "HH" or _t == "HL" ? #54D6A8 : _t == "LH" or _t == "LL" ? #FF9AA8 : #AAB6C5
+
+// ---- swing structure: HH / HL / LH / LL, BOS / CHoCH ----
+float swingHighConfirmed = ta.pivothigh(high, structureLookback, structureLookback)
+float swingLowConfirmed = ta.pivotlow(low, structureLookback, structureLookback)
+var float prevSwingHigh = na
+var float prevSwingLow = na
+var float activeSwingHigh = na
+var float activeSwingLow = na
+var int activeSwingHighBar = na
+var int activeSwingLowBar = na
+var bool activeSwingHighSwept = false
+var bool activeSwingLowSwept = false
+var int lastHighBreakBar = na
+var int lastLowBreakBar = na
+var int marketStructureBias = 0
+
+if not na(swingHighConfirmed)
+    string highTag = na(prevSwingHigh) ? "SH" : swingHighConfirmed > prevSwingHigh ? "HH" : "LH"
+    if showStructure
+        structureLabels.push(label.new(x = bar_index - structureLookback, y = swingHighConfirmed, text = highTag, xloc = xloc.bar_index, style = label.style_label_down, color = color.new(#000000, 100), textcolor = f_structCol(highTag), size = size.tiny))
+    prevSwingHigh := swingHighConfirmed
+    activeSwingHigh := swingHighConfirmed
+    activeSwingHighBar := bar_index - structureLookback
+    activeSwingHighSwept := false
+
+if not na(swingLowConfirmed)
+    string lowTag = na(prevSwingLow) ? "SL" : swingLowConfirmed > prevSwingLow ? "HL" : "LL"
+    if showStructure
+        structureLabels.push(label.new(x = bar_index - structureLookback, y = swingLowConfirmed, text = lowTag, xloc = xloc.bar_index, style = label.style_label_up, color = color.new(#000000, 100), textcolor = f_structCol(lowTag), size = size.tiny))
+    prevSwingLow := swingLowConfirmed
+    activeSwingLow := swingLowConfirmed
+    activeSwingLowBar := bar_index - structureLookback
+    activeSwingLowSwept := false
+
+bool erlBuySideSweepReclaim = false
+bool erlSellSideSweepReclaim = false
+if barstate.isconfirmed and not na(activeSwingHigh) and not activeSwingHighSwept and high > activeSwingHigh
+    erlBuySideSweepReclaim := close < activeSwingHigh
+    activeSwingHighSwept := true
+if barstate.isconfirmed and not na(activeSwingLow) and not activeSwingLowSwept and low < activeSwingLow
+    erlSellSideSweepReclaim := close > activeSwingLow
+    activeSwingLowSwept := true
+
+plot(showExternalLiquidity and not na(activeSwingHigh) and not activeSwingHighSwept and activeSwingHigh > close ? activeSwingHigh : na, title = "ERL High", color = color.new(#FF7185, 18), linewidth = 1, style = plot.style_stepline)
+plot(showExternalLiquidity and not na(activeSwingLow) and not activeSwingLowSwept and activeSwingLow < close ? activeSwingLow : na, title = "ERL Low", color = color.new(#35C99A, 18), linewidth = 1, style = plot.style_stepline)
+
+// crossover / crossunder are evaluated every bar (not inside a short-circuit expression)
+bool crossUpHigh = ta.crossover(close, activeSwingHigh)
+bool crossDnLow = ta.crossunder(close, activeSwingLow)
+bool bullBreak = barstate.isconfirmed and not na(activeSwingHigh) and crossUpHigh and (na(lastHighBreakBar) or lastHighBreakBar != activeSwingHighBar)
+bool bearBreak = barstate.isconfirmed and not na(activeSwingLow) and crossDnLow and (na(lastLowBreakBar) or lastLowBreakBar != activeSwingLowBar)
+
+if bullBreak
+    string btU = marketStructureBias == -1 ? "CHoCH" : "BOS"
+    if showBreaks
+        color bcU = btU == "CHoCH" ? #F5C451 : #B7C4D6
+        structureLines.push(line.new(x1 = activeSwingHighBar, y1 = activeSwingHigh, x2 = bar_index, y2 = activeSwingHigh, xloc = xloc.bar_index, color = color.new(bcU, 22), style = line.style_dashed, width = 1))
+        structureLabels.push(label.new(x = int(math.floor((activeSwingHighBar + bar_index) / 2)), y = activeSwingHigh, text = btU, xloc = xloc.bar_index, style = label.style_label_down, color = color.new(#000000, 100), textcolor = color.new(bcU, 5), size = size.tiny))
+    lastHighBreakBar := activeSwingHighBar
+    marketStructureBias := 1
+
+if bearBreak
+    string btD = marketStructureBias == 1 ? "CHoCH" : "BOS"
+    if showBreaks
+        color bcD = btD == "CHoCH" ? #F5C451 : #B7C4D6
+        structureLines.push(line.new(x1 = activeSwingLowBar, y1 = activeSwingLow, x2 = bar_index, y2 = activeSwingLow, xloc = xloc.bar_index, color = color.new(bcD, 22), style = line.style_dashed, width = 1))
+        structureLabels.push(label.new(x = int(math.floor((activeSwingLowBar + bar_index) / 2)), y = activeSwingLow, text = btD, xloc = xloc.bar_index, style = label.style_label_up, color = color.new(#000000, 100), textcolor = color.new(bcD, 5), size = size.tiny))
+    lastLowBreakBar := activeSwingLowBar
+    marketStructureBias := -1
+
+// ---- S&D lifecycle first: clear invalidated zones and record retests before admitting new candidates ----
+array.clear(invalidatedSideThisBar)
+array.clear(invalidatedTopThisBar)
+array.clear(invalidatedBotThisBar)
+
+bool newDemandZoneEvent = false
+bool newSupplyZoneEvent = false
+bool demandZoneEntryEvent = false
+bool supplyZoneEntryEvent = false
+bool highConfluenceZoneEvent = false
+bool demandZoneInvalidatedEvent = false
+bool supplyZoneInvalidatedEvent = false
+bool demandFirstRetestThisBar = false
+bool supplyFirstRetestThisBar = false
+bool demandInvalidatedThisBar = false
+bool supplyInvalidatedThisBar = false
+
+// ---- zone upkeep: invalidation, visits, POI, tag text ----
+if barstate.isconfirmed and znSide.size() > 0
+    for i = znSide.size() - 1 to 0
+        float zT = znTop.get(i)
+        float zB = znBot.get(i)
+        bool broken = znSide.get(i) == 1 ? close < zB : close > zT
+        if broken
+            int brokenSide = znSide.get(i)
+            invalidatedSideThisBar.push(brokenSide)
+            invalidatedTopThisBar.push(zT)
+            invalidatedBotThisBar.push(zB)
+            if brokenSide == 1
+                demandZoneInvalidatedEvent := true
+                demandInvalidatedThisBar := true
+                sndInvalidatedDemand += 1
+            else
+                supplyZoneInvalidatedEvent := true
+                supplyInvalidatedThisBar := true
+                sndInvalidatedSupply += 1
+            f_zoneRemove(i)
+        else
+            bool inside = high >= zB and low <= zT
+            bool insidePrev = high[1] >= zB and low[1] <= zT
+            if bar_index > znBar.get(i) and inside and not insidePrev
+                bool firstRetest = znFresh.get(i)
+                if znSide.get(i) == 1
+                    demandZoneEntryEvent := true
+                    if firstRetest
+                        demandFirstRetestThisBar := true
+                        sndFirstRetestDemand += 1
+                else
+                    supplyZoneEntryEvent := true
+                    if firstRetest
+                        supplyFirstRetestThisBar := true
+                        sndFirstRetestSupply += 1
+                znFresh.set(i, false)
+                znTouch.set(i, znTouch.get(i) + 1)
+
+
+// ---- S&D detection and admission ----
+bool bullRun = true
+bool bearRun = true
+for j = 0 to sndRunLength - 1
+    bullRun := bullRun and close[j] > open[j]
+    bearRun := bearRun and close[j] < open[j]
+bool bullRunStart = bullRun and not bullRun[1]
+bool bearRunStart = bearRun and not bearRun[1]
+int bo = sndRunLength
+float baseAtr = atr[bo]
+float baseHi = high[bo]
+float baseLo = low[bo]
+float baseTopBody = math.max(open[bo], close[bo])
+float baseBotBody = math.min(open[bo], close[bo])
+bool compactBase = not na(baseAtr) and baseAtr > 0 and (baseHi - baseLo) <= baseAtr * 1.25
+bool histOk = bar_index > bo + sndLegIn + 2
+float legInDelta = histOk and not na(baseAtr) and baseAtr > 0 ? close[bo + 1] - close[bo + 1 + sndLegIn] : na
+float legInThreshold = not na(baseAtr) ? baseAtr * sndMinLegInAtr : na
+bool legDown = not na(legInDelta) and not na(legInThreshold) and legInDelta <= -legInThreshold
+bool legUp = not na(legInDelta) and not na(legInThreshold) and legInDelta >= legInThreshold
+
+bool demandRunTrigger = showSndZones and barstate.isconfirmed and histOk and bullRunStart
+bool supplyRunTrigger = showSndZones and barstate.isconfirmed and histOk and bearRunStart
+if demandRunTrigger
+    sndRawDemandTriggers += 1
+if supplyRunTrigger
+    sndRawSupplyTriggers += 1
+
+bool demandBaseDeparturePass = demandRunTrigger and compactBase and close > baseHi and (close - baseTopBody) >= sndImpulseAtr * baseAtr
+bool supplyBaseDeparturePass = supplyRunTrigger and compactBase and close < baseLo and (baseBotBody - close) >= sndImpulseAtr * baseAtr
+if demandBaseDeparturePass
+    sndBaseDepartureDemand += 1
+if supplyBaseDeparturePass
+    sndBaseDepartureSupply += 1
+
+float dTop = baseTopBody
+float dBot = baseLo
+float sTop = baseHi
+float sBot = baseBotBody
+bool demandWidthPass = demandBaseDeparturePass and dTop - dBot > 0 and dTop - dBot <= sndMaxWidthAtr * baseAtr
+bool supplyWidthPass = supplyBaseDeparturePass and sTop - sBot > 0 and sTop - sBot <= sndMaxWidthAtr * baseAtr
+
+// Candidate-state diagnostics are evaluated for every raw run start, even when a
+// candidate fails the current impulse/base/width settings. This enables offline threshold sweeps.
+bool demandFreshOverlapCandidate = demandRunTrigger and dTop > dBot and f_zoneOverlapClass(1, dTop, dBot, true)
+bool demandTestedOverlapCandidate = demandRunTrigger and dTop > dBot and f_zoneOverlapClass(1, dTop, dBot, false)
+bool supplyFreshOverlapCandidate = supplyRunTrigger and sTop > sBot and f_zoneOverlapClass(-1, sTop, sBot, true)
+bool supplyTestedOverlapCandidate = supplyRunTrigger and sTop > sBot and f_zoneOverlapClass(-1, sTop, sBot, false)
+bool demandSameBarInvalidatedOverlapCandidate = demandRunTrigger and dTop > dBot and f_overlapsInvalidatedThisBar(1, dTop, dBot)
+bool supplySameBarInvalidatedOverlapCandidate = supplyRunTrigger and sTop > sBot and f_overlapsInvalidatedThisBar(-1, sTop, sBot)
+bool demandAcceptedThisBar = false
+bool supplyAcceptedThisBar = false
+
+if demandWidthPass
+    sndWidthPassDemand += 1
+    if demandSameBarInvalidatedOverlapCandidate
+        sndSameBarInvalidatedDemand += 1
+    if demandFreshOverlapCandidate or demandTestedOverlapCandidate
+        // Exclusive attribution: Fresh takes priority when a candidate overlaps both states.
+        if demandFreshOverlapCandidate
+            sndRejectFreshDemand += 1
+        else
+            sndRejectTestedDemand += 1
+    else
+        // Neutral leg-in stays unclassified as a reversal/continuation and is retained as BASE.
+        string dType = legDown ? "DBR" : legUp ? "RBR" : "BASE"
+        string dMml = f_zoneMml(dTop, dBot)
+        int dQuality = f_zoneQuality(1, dTop, dBot)
+        box dBox = box.new(left = bar_index - bo, top = dTop, right = bar_index + 1, bottom = dBot, xloc = xloc.bar_index, border_color = color.new(#35C99A, 18), border_width = 1, bgcolor = color.new(#35C99A, 89), extend = extend.right)
+        label dLbl = label.new(x = math.max(bar_index - bo, bar_index - sndTagBack), y = (dTop + dBot) / 2.0, text = f_zoneText(1, dType, dTop, dBot, true, 0, dMml, false, dQuality), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(#000000, 100), textcolor = #54D6A8, size = size.tiny)
+        znBox.unshift(dBox)
+        znTag.unshift(dLbl)
+        znSide.unshift(1)
+        znFresh.unshift(true)
+        znTouch.unshift(0)
+        znBar.unshift(bar_index)
+        znType.unshift(dType)
+        znMml.unshift(dMml)
+        znTop.unshift(dTop)
+        znBot.unshift(dBot)
+        znQuality.unshift(dQuality)
+        sndAcceptedDemand += 1
+        demandAcceptedThisBar := true
+        newDemandZoneEvent := true
+        if dQuality == 3
+            highConfluenceZoneEvent := true
+        f_trimSide(1)
+
+if supplyWidthPass
+    sndWidthPassSupply += 1
+    if supplySameBarInvalidatedOverlapCandidate
+        sndSameBarInvalidatedSupply += 1
+    if supplyFreshOverlapCandidate or supplyTestedOverlapCandidate
+        if supplyFreshOverlapCandidate
+            sndRejectFreshSupply += 1
+        else
+            sndRejectTestedSupply += 1
+    else
+        string sType = legUp ? "RBD" : legDown ? "DBD" : "BASE"
+        string sMml = f_zoneMml(sTop, sBot)
+        int sQuality = f_zoneQuality(-1, sTop, sBot)
+        box sBox = box.new(left = bar_index - bo, top = sTop, right = bar_index + 1, bottom = sBot, xloc = xloc.bar_index, border_color = color.new(#FF7185, 18), border_width = 1, bgcolor = color.new(#FF7185, 89), extend = extend.right)
+        label sLbl = label.new(x = math.max(bar_index - bo, bar_index - sndTagBack), y = (sTop + sBot) / 2.0, text = f_zoneText(-1, sType, sTop, sBot, true, 0, sMml, false, sQuality), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(#000000, 100), textcolor = #FF9AA8, size = size.tiny)
+        znBox.unshift(sBox)
+        znTag.unshift(sLbl)
+        znSide.unshift(-1)
+        znFresh.unshift(true)
+        znTouch.unshift(0)
+        znBar.unshift(bar_index)
+        znType.unshift(sType)
+        znMml.unshift(sMml)
+        znTop.unshift(sTop)
+        znBot.unshift(sBot)
+        znQuality.unshift(sQuality)
+        sndAcceptedSupply += 1
+        supplyAcceptedThisBar := true
+        newSupplyZoneEvent := true
+        if sQuality == 3
+            highConfluenceZoneEvent := true
+        f_trimSide(-1)
+
+//=============================================================================
+// S&D TEST SERIES — exported by TradingView's "Export chart data" CSV.
+// display.data_window keeps these columns off the chart while preserving CSV output.
+// Binary columns are 1/0; ATR and price columns retain per-candidate measurements.
+//=============================================================================
+float sndDemandBaseRangeAtr = demandRunTrigger and not na(baseAtr) and baseAtr > 0 ? (baseHi - baseLo) / baseAtr : na
+float sndSupplyBaseRangeAtr = supplyRunTrigger and not na(baseAtr) and baseAtr > 0 ? (baseHi - baseLo) / baseAtr : na
+float sndDemandDepartureAtr = demandRunTrigger and not na(baseAtr) and baseAtr > 0 ? (close - baseTopBody) / baseAtr : na
+float sndSupplyDepartureAtr = supplyRunTrigger and not na(baseAtr) and baseAtr > 0 ? (baseBotBody - close) / baseAtr : na
+float sndDemandZoneWidthAtr = demandRunTrigger and not na(baseAtr) and baseAtr > 0 ? (dTop - dBot) / baseAtr : na
+float sndSupplyZoneWidthAtr = supplyRunTrigger and not na(baseAtr) and baseAtr > 0 ? (sTop - sBot) / baseAtr : na
+
+plot(demandRunTrigger ? 1 : 0, "SND_D_RawRun", display = display.data_window)
+plot(sndDemandBaseRangeAtr, "SND_D_BaseRangeATR", display = display.data_window)
+plot(demandRunTrigger ? (compactBase ? 1 : 0) : 0, "SND_D_CompactPass", display = display.data_window)
+plot(demandRunTrigger ? (close > baseHi ? 1 : 0) : 0, "SND_D_CloseOutside", display = display.data_window)
+plot(sndDemandDepartureAtr, "SND_D_DepartureBodyATR", display = display.data_window)
+plot(sndDemandZoneWidthAtr, "SND_D_ZoneWidthATR", display = display.data_window)
+plot(demandRunTrigger and dTop > dBot ? dTop : na, "SND_D_ZoneTop", display = display.data_window)
+plot(demandRunTrigger and dTop > dBot ? dBot : na, "SND_D_ZoneBottom", display = display.data_window)
+plot(demandFreshOverlapCandidate ? 1 : 0, "SND_D_FreshOverlap", display = display.data_window)
+plot(demandTestedOverlapCandidate ? 1 : 0, "SND_D_TestedOverlap", display = display.data_window)
+plot(demandSameBarInvalidatedOverlapCandidate ? 1 : 0, "SND_D_SameBarInvalidated", display = display.data_window)
+plot(demandAcceptedThisBar ? 1 : 0, "SND_D_Accepted", display = display.data_window)
+plot(demandFirstRetestThisBar ? 1 : 0, "SND_D_FirstRetest", display = display.data_window)
+plot(demandInvalidatedThisBar ? 1 : 0, "SND_D_Invalidated", display = display.data_window)
+
+plot(supplyRunTrigger ? 1 : 0, "SND_S_RawRun", display = display.data_window)
+plot(sndSupplyBaseRangeAtr, "SND_S_BaseRangeATR", display = display.data_window)
+plot(supplyRunTrigger ? (compactBase ? 1 : 0) : 0, "SND_S_CompactPass", display = display.data_window)
+plot(supplyRunTrigger ? (close < baseLo ? 1 : 0) : 0, "SND_S_CloseOutside", display = display.data_window)
+plot(sndSupplyDepartureAtr, "SND_S_DepartureBodyATR", display = display.data_window)
+plot(sndSupplyZoneWidthAtr, "SND_S_ZoneWidthATR", display = display.data_window)
+plot(supplyRunTrigger and sTop > sBot ? sTop : na, "SND_S_ZoneTop", display = display.data_window)
+plot(supplyRunTrigger and sTop > sBot ? sBot : na, "SND_S_ZoneBottom", display = display.data_window)
+plot(supplyFreshOverlapCandidate ? 1 : 0, "SND_S_FreshOverlap", display = display.data_window)
+plot(supplyTestedOverlapCandidate ? 1 : 0, "SND_S_TestedOverlap", display = display.data_window)
+plot(supplySameBarInvalidatedOverlapCandidate ? 1 : 0, "SND_S_SameBarInvalidated", display = display.data_window)
+plot(supplyAcceptedThisBar ? 1 : 0, "SND_S_Accepted", display = display.data_window)
+plot(supplyFirstRetestThisBar ? 1 : 0, "SND_S_FirstRetest", display = display.data_window)
+plot(supplyInvalidatedThisBar ? 1 : 0, "SND_S_Invalidated", display = display.data_window)
+
+if barstate.isconfirmed and znSide.size() > 0
+    int poiD = -1
+    int poiS = -1
+    float poiDd = na
+    float poiSd = na
+    // Choose the nearest active zone on the correct side of price; tested zones remain eligible.
+    for i = 0 to znSide.size() - 1
+        if znSide.get(i) == 1
+            float zBot = znBot.get(i)
+            if zBot <= close
+                float dd = math.max(close - znTop.get(i), 0.0)
+                if na(poiDd) or dd < poiDd
+                    poiDd := dd
+                    poiD := i
+        else
+            float zTop = znTop.get(i)
+            if zTop >= close
+                float ds2 = math.max(znBot.get(i) - close, 0.0)
+                if na(poiSd) or ds2 < poiSd
+                    poiSd := ds2
+                    poiS := i
+    for i = 0 to znSide.size() - 1
+        bool isDem = znSide.get(i) == 1
+        bool isPoi = (isDem and i == poiD) or (not isDem and i == poiS)
+        bool displayZone = showSndZones and (not nearestFreshSndOnly or isPoi)
+        bool isFresh = znFresh.get(i)
+        color zoneBase = isDem ? #35C99A : #FF7185
+        color labelBase = isPoi ? (isFresh ? (isDem ? #54D6A8 : #FF9AA8) : #AAB3C0) : color.new(zoneBase, isFresh ? 38 : 62)
+        int fillAlpha = isPoi ? (isFresh ? 87 : 92) : (isFresh ? 96 : 98)
+        int borderAlpha = isPoi ? (isFresh ? 20 : 58) : (isFresh ? 76 : 88)
+        label tg = znTag.get(i)
+        label.set_text(tg, displayZone ? f_zoneText(znSide.get(i), znType.get(i), znTop.get(i), znBot.get(i), isFresh, znTouch.get(i), znMml.get(i), isPoi, znQuality.get(i)) : "")
+        label.set_tooltip(tg, f_zoneTooltip(znSide.get(i), znType.get(i), znTop.get(i), znBot.get(i), isFresh, znTouch.get(i), znMml.get(i), isPoi, znQuality.get(i)))
+        label.set_x(tg, math.max(box.get_left(znBox.get(i)), bar_index - sndTagBack))
+        label.set_y(tg, (znTop.get(i) + znBot.get(i)) / 2.0)
+        label.set_textcolor(tg, displayZone ? labelBase : color.new(color.gray, 100))
+        box.set_bgcolor(znBox.get(i), displayZone ? color.new(zoneBase, fillAlpha) : color.new(color.gray, 100))
+        box.set_border_color(znBox.get(i), displayZone ? color.new(zoneBase, borderAlpha) : color.new(color.gray, 100))
+
+while structureLabels.size() > structureLabelLimit
+    label.delete(structureLabels.shift())
+while structureLines.size() > 24
+    line.delete(structureLines.shift())
+
+alertcondition(newDemandZoneEvent, "New Demand Zone", "New demand zone formed on {{ticker}} {{interval}}")
+alertcondition(newSupplyZoneEvent, "New Supply Zone", "New supply zone formed on {{ticker}} {{interval}}")
+alertcondition(demandZoneEntryEvent, "Price Entered Demand Zone", "Price entered a demand zone on {{ticker}} {{interval}}")
+alertcondition(supplyZoneEntryEvent, "Price Entered Supply Zone", "Price entered a supply zone on {{ticker}} {{interval}}")
+alertcondition(highConfluenceZoneEvent, "New High-Confluence S&D Zone", "A 3/3 high-confluence S&D zone formed on {{ticker}} {{interval}}")
+alertcondition(demandZoneInvalidatedEvent or supplyZoneInvalidatedEvent, "S&D Zone Invalidated", "An S&D zone was invalidated on {{ticker}} {{interval}}")
+alertcondition(erlBuySideSweepReclaim, "ERL Buy-Side Sweep-Reclaim", "Price swept above an external swing high and closed back below on {{ticker}} {{interval}}")
+alertcondition(erlSellSideSweepReclaim, "ERL Sell-Side Sweep-Reclaim", "Price swept below an external swing low and closed back above on {{ticker}} {{interval}}")
+
+//=============================================================================
+// CLEAN CHART: ONLY THE CURRENT GRID
+//=============================================================================
+var array<line> mmlLines = array.new<line>()
+var array<label> mmlLabels = array.new<label>()
+var linefill rangeFill = na
+
+string posDashV = posDash == "Top left" ? position.top_left : posDash == "Top center" ? position.top_center : posDash == "Top right" ? position.top_right : posDash == "Middle left" ? position.middle_left : posDash == "Middle right" ? position.middle_right : posDash == "Bottom left" ? position.bottom_left : posDash == "Bottom center" ? position.bottom_center : position.bottom_right
+
+// 20 data rows at most in Full mode, plus the header row.
+var table dash = table.new(posDashV, 2, 21, bgcolor = tblBg, frame_color = color.new(color.gray, 60), frame_width = 1, border_width = 0)
+var table sndDiag = table.new(position.bottom_left, 3, 11, bgcolor = color.new(#101820, 12), frame_color = color.new(color.gray, 55), frame_width = 1, border_width = 1)
+
+f_row(array<string> _k, array<string> _v, array<color> _c, string _kk, string _vv, color _cc) =>
+    _k.push(_kk)
+    _v.push(_vv)
+    _c.push(_cc)
+    true
+
+if barstate.islast
+    array<float> lv = array.from(mmlMinus2, mmlMinus1, mml0, mml1, mml2, mml3, mml4, mml5, mml6, mml7, mml8, mmlPlus1, mmlPlus2)
+    array<string> nm = array.from("-2/8", "-1/8", "0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8", "+1/8", "+2/8")
+
+    if not na(rangeFill)
+        linefill.delete(rangeFill)
+    for oldLine in mmlLines
+        line.delete(oldLine)
+    for oldLabel in mmlLabels
+        label.delete(oldLabel)
+    mmlLines.clear()
+    mmlLabels.clear()
+
+    if hasMml
+        color cBlu = #62A8FF
+        color cRed = #FF7185
+        color cGrn = #35C99A
+        color cGry = #9AA7B8
+        float stp8 = (mml8 - mml0) / 8.0
+        // draw index: 0:-3/8 1:-2/8 2:-1/8 3:0/8 4:1/8 5:2/8 6:3/8 7:4/8 8:5/8 9:6/8 10:7/8 11:8/8 12:+1/8 13:+2/8 14:+3/8
+        array<float> dlv = array.from(mmlMinus2 - stp8, mmlMinus2, mmlMinus1, mml0, mml1, mml2, mml3, mml4, mml5, mml6, mml7, mml8, mmlPlus1, mmlPlus2, mmlPlus2 + stp8)
+        array<int> dsl = array.from(-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1)
+        array<string> dnm = array.from("-3/8", "-2/8", "-1/8", "0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8", "+1/8", "+2/8", "+3/8")
+        array<string> dds = array.from("Imminent Bullish Reversal", "Extreme Oversold - Reverse Anytime", "Oversold", "Maximum Support", "Weak, Stall & Reverse", "Market Turning Point", "Lower Range Limit", "Key Decision Area", "Upper Range Limit", "Market Turning Point", "Weak, Stall & Reverse", "Maximum Resistance", "Overbought", "Extreme Overbought - Reverse Anytime", "Imminent Bearish Reversal")
+        array<color> dcl = array.from(cGrn, cRed, cGry, cBlu, cGry, cRed, cGrn, cBlu, cGrn, cRed, cGry, cBlu, cGry, cRed, cGrn)
+
+        int nUp = -1
+        int nDn = -1
+        for k = 0 to 14
+            float yk = dlv.get(k)
+            if not na(yk)
+                if yk > close and (nUp < 0 or yk < dlv.get(nUp))
+                    nUp := k
+                if yk < close and (nDn < 0 or yk > dlv.get(nDn))
+                    nDn := k
+
+        int rollingX1 = math.max(bar_index - lineBars, 0)
+        // bar_index drawings cannot start more than 9,999 bars in the past.
+        int anchoredX1 = na(activeFrameStartBar) ? rollingX1 : math.max(activeFrameStartBar, bar_index - 9999)
+        int x1 = frameMode == "Rolling (legacy)" ? rollingX1 : anchoredX1
+        line l3 = na
+        line l5 = na
+        for i = 0 to 14
+            bool isThird = i == 0 or i == 14
+            bool isExt2 = i == 1 or i == 2 or i == 12 or i == 13
+            bool isMinor = i == 4 or i == 10
+            bool isKey = i == 3 or i == 7 or i == 11
+            bool isDash = i == 4 or i == 6 or i == 8 or i == 10
+            bool vis = (not isThird or show3_8) and (not isExt2 or showExtensions) and (not isMinor or showMinor)
+            float y = dlv.get(i)
+            if vis and not na(y)
+                string sty = isThird or isExt2 ? line.style_dotted : isDash ? line.style_dashed : line.style_solid
+                color c = dcl.get(i)
+                line ln = line.new(x1 = x1, y1 = y, x2 = bar_index, y2 = y, xloc = xloc.bar_index, extend = extend.right, color = color.new(c, isKey ? 0 : 16), style = sty, width = isKey ? 2 : 1)
+                mmlLines.push(ln)
+                if i == 6
+                    l3 := ln
+                if i == 8
+                    l5 := ln
+                bool lblOn = labelMode == "All levels" or (labelMode == "Key levels only" and (i == 3 or i == 5 or i == 7 or i == 9 or i == 11))
+                if lblOn
+                    int slot = dsl.get(i)
+                    int dirI = y > close ? 1 : 0
+                    string statTxt = effProb and slot >= 0 ? "  |  " + (probFmt == "Detailed" ? (dirI == 1 ? "res " : "sup ") : "") + f_probTxt(0, dirI, regNow, slot) : ""
+                    string reactionTxt = showReactionStats and slot >= 0 ? "  |  " + f_reactionTxt(3, dirI, regNow, slot, "SW") + "  " + f_reactionTxt(4, dirI, regNow, slot, "AC") : ""
+                    string detailedTxt = dnm.get(i) + (effNames ? " " + dds.get(i) : "") + " -- " + str.tostring(y, format.mintick) + statTxt + reactionTxt
+                    string txt = murreyLabelFormat == "Compact" ? dnm.get(i) + "  " + str.tostring(y, format.mintick) : detailedTxt
+                    bool nearLvl = i == nUp or i == nDn
+                    label lb = label.new(x = bar_index + labelOffset, y = y, text = txt, xloc = xloc.bar_index, color = color.new(#000000, 100), style = label.style_label_lower_left, textcolor = color.new(c, nearLvl ? 0 : 14), size = lsz)
+                    label.set_tooltip(lb, dnm.get(i) + " — " + dds.get(i) + "\nPrice: " + str.tostring(y, format.mintick) + statTxt + reactionTxt + "\nHover details are descriptive, not a standalone trading signal.")
+                    mmlLabels.push(lb)
+        if showRangeFill and not na(l3) and not na(l5)
+            rangeFill := linefill.new(l3, l5, color.new(#4B78A8, 92))
+
+    //-------------------------------------------------------------------------
+    // Dashboard (Compact / Standard / Full)
+    //-------------------------------------------------------------------------
+    if effDash
+        float upV = na
+        float dnV = na
+        string upN = "-"
+        string dnN = "-"
+        int upI = -1
+        int dnI = -1
+        for j = 0 to 12
+            float yy = lv.get(j)
+            if not na(yy)
+                if yy > close and (na(upV) or yy < upV)
+                    upV := yy
+                    upN := nm.get(j)
+                    upI := j
+                if yy < close and (na(dnV) or yy > dnV)
+                    dnV := yy
+                    dnN := nm.get(j)
+                    dnI := j
+
+        string zone = not hasMml ? "Warming up" : close < mml0 ? "Below 0/8 (extended)" : close < mml2 ? "0/8 - 2/8 support" : close < mml3 ? "2/8 - 3/8" : close <= mml5 ? "3/8 - 5/8 range" : close <= mml6 ? "5/8 - 6/8" : close <= mml8 ? "6/8 - 8/8 resistance" : "Above 8/8 (extended)"
+        string srcTf = effectiveGridTf + (gridTfFallback ? " (fallback)" : "")
+        string trendTxt = upTrend ? "Up" : dnTrend ? "Down" : "Flat"
+        color trendCol = upTrend ? color.lime : dnTrend ? color.red : color.gray
+        string adxTxt = na(adx) ? "n/a" : str.tostring(adx, "#.0") + (adx < adxThr ? " Range" : " Trend")
+        string signalAge = na(lastSignalBar) ? "-" : str.tostring(bar_index - lastSignalBar) + " bars ago"
+        string signalTxt = lastSignalName + (na(lastSignalEntry) ? "" : " @ " + str.tostring(lastSignalEntry, format.mintick))
+        color signalCol = lastSignalDir == 1 ? #35C99A : lastSignalDir == -1 ? #FF7185 : color.silver
+
+        int realR = f_sumRB(0, regNow, true)
+        int realB = f_sumRB(0, regNow, false)
+        int ctrR = f_sumRB(2, regNow, true)
+        int ctrB = f_sumRB(2, regNow, false)
+        int realN = realR + realB
+        int ctrN = ctrR + ctrB
+        float realP = realN > 0 ? 100.0 * realR / realN : na
+        float ctrP = ctrN > 0 ? 100.0 * ctrR / ctrN : na
+        float deltaPp = not na(realP) and not na(ctrP) ? realP - ctrP : na
+        string rcTxt = realN >= probMinN and ctrN >= probMinN ? "Real " + str.tostring(realP, "#") + "% | Ctrl " + str.tostring(ctrP, "#") + "% | Δ " + str.tostring(deltaPp, "#.0") + " pp (descriptive)" : "collecting " + str.tostring(realN) + " / " + str.tostring(ctrN)
+        color rcCol = realN >= probMinN and ctrN >= probMinN ? color.yellow : color.gray
+
+        string dmdTxt = "none"
+        string supTxt = "none"
+        color dmdCol = color.gray
+        color supCol = color.gray
+        float bestD = na
+        float bestS = na
+        if znSide.size() > 0 and atr > 0
+            for zi = 0 to znSide.size() - 1
+                float zTop = znTop.get(zi)
+                float zBot = znBot.get(zi)
+                string zTxt = znType.get(zi) + "  " + str.tostring(zBot, format.mintick) + " - " + str.tostring(zTop, format.mintick) + "  " + (znFresh.get(zi) ? "FRESH" : "TESTED")
+                if znSide.get(zi) == 1
+                    if zBot <= close
+                        float dd = math.max(close - zTop, 0.0)
+                        if na(bestD) or dd < bestD
+                            bestD := dd
+                            dmdTxt := zTxt + "  (" + str.tostring(dd / atr, "#.0") + " ATR)"
+                            dmdCol := znFresh.get(zi) ? #54D6A8 : color.silver
+                else
+                    if zTop >= close
+                        float ds3 = math.max(zBot - close, 0.0)
+                        if na(bestS) or ds3 < bestS
+                            bestS := ds3
+                            supTxt := zTxt + "  (" + str.tostring(ds3 / atr, "#.0") + " ATR)"
+                            supCol := znFresh.get(zi) ? #FF9AA8 : color.silver
+
+        bool dStd = effDashDetail != "Compact"
+        bool dFull = effDashDetail == "Full"
+        array<string> dK = array.new<string>()
+        array<string> dV = array.new<string>()
+        array<color> dC = array.new<color>()
+        f_row(dK, dV, dC, "Zone", zone, color.white)
+        if dStd
+            f_row(dK, dV, dC, "4/8 pivot", hasMml ? str.tostring(mml4, format.mintick) : "n/a", close >= mml4 ? color.lime : color.orange)
+        f_row(dK, dV, dC, "Next up", upN + "  " + (na(upV) ? "" : str.tostring(upV, format.mintick)), color.white)
+        f_row(dK, dV, dC, "Next down", dnN + "  " + (na(dnV) ? "" : str.tostring(dnV, format.mintick)), color.white)
+        f_row(dK, dV, dC, "ADX | Trend", adxTxt + " | " + trendTxt, adx < adxThr ? color.yellow : trendCol)
+        if dStd
+            string frameModeTxt = frameMode == "Rolling (legacy)" ? "Rolling (legacy)" : frameMode == "Anchored" ? "Anchored / periodic" : "Hybrid / escape"
+            f_row(dK, dV, dC, "Frame mode", frameModeTxt, frameMode == "Hybrid" ? #35C99A : color.white)
+            f_row(dK, dV, dC, "Grid age", str.tostring(gridAge) + " chart bars", gridAge >= minGridAge ? color.white : color.orange)
+            f_row(dK, dV, dC, "Touch up (res)", upI >= 0 ? f_probTxt(0, 1, regNow, upI) : "-", color.white)
+            f_row(dK, dV, dC, "Touch down (sup)", dnI >= 0 ? f_probTxt(0, 0, regNow, dnI) : "-", color.white)
+            f_row(dK, dV, dC, "Real vs Control", rcTxt, rcCol)
+            f_row(dK, dV, dC, "Demand (nearest)", dmdTxt, dmdCol)
+            f_row(dK, dV, dC, "Supply (nearest)", supTxt, supCol)
+        if dFull
+            f_row(dK, dV, dC, "Grid | Chart TF", srcTf + " | " + timeframe.period, color.white)
+            f_row(dK, dV, dC, "Pin up (res)", upI >= 0 ? f_probTxt(1, 1, regNow, upI) : "-", color.white)
+            f_row(dK, dV, dC, "Pin down (sup)", dnI >= 0 ? f_probTxt(1, 0, regNow, dnI) : "-", color.white)
+            f_row(dK, dV, dC, "Sweep up / down", (upI >= 0 ? f_reactionTxt(3, 1, regNow, upI, "SW") : "-") + " / " + (dnI >= 0 ? f_reactionTxt(3, 0, regNow, dnI, "SW") : "-"), color.white)
+            f_row(dK, dV, dC, "Accept up / down", (upI >= 0 ? f_reactionTxt(4, 1, regNow, upI, "AC") : "-") + " / " + (dnI >= 0 ? f_reactionTxt(4, 0, regNow, dnI, "AC") : "-"), color.white)
+            f_row(dK, dV, dC, "Probability filter", useProbFilter ? "ON (LB >= " + str.tostring(minLB, "#") + "%)" : "OFF - stats only", useProbFilter ? color.aqua : color.yellow)
+        f_row(dK, dV, dC, "Last setup", signalTxt, signalCol)
+        f_row(dK, dV, dC, "Signal age", signalAge, color.silver)
+
+        table.cell(dash, 0, 0, "MURREY MATH VISUAL v2.12.0", bgcolor = color.new(#34465B, 10), text_color = color.white, text_size = tsz, text_halign = text.align_left)
+        table.cell(dash, 1, 0, "grid " + srcTf, bgcolor = color.new(#34465B, 10), text_color = color.white, text_size = tsz, text_halign = text.align_right)
+        int nRows = dK.size()
+        for r = 0 to nRows - 1
+            table.cell(dash, 0, r + 1, dK.get(r), text_color = color.silver, text_size = tsz, text_halign = text.align_left)
+            table.cell(dash, 1, r + 1, dV.get(r), text_color = dC.get(r), text_size = tsz, text_halign = text.align_right)
+        // Valid row indexes are 0..20. Clear unused rows only when one exists.
+        if nRows + 1 <= 20
+            table.clear(dash, 0, nRows + 1, 1, 20)
+    else
+        table.clear(dash, 0, 0, 1, 20)
+
+    if showSndDiagnostics
+        color diagHead = color.new(#34465B, 8)
+        color diagBody = color.new(#101820, 8)
+        table.cell(sndDiag, 0, 0, "S&D ADMISSION", bgcolor = diagHead, text_color = color.white, text_size = size.tiny, text_halign = text.align_left)
+        table.cell(sndDiag, 1, 0, "DEMAND", bgcolor = diagHead, text_color = #54D6A8, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 0, "SUPPLY", bgcolor = diagHead, text_color = #FF9AA8, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 1, "Raw run starts", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 1, str.tostring(sndRawDemandTriggers), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 1, str.tostring(sndRawSupplyTriggers), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 2, "Base + departure pass", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 2, str.tostring(sndBaseDepartureDemand), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 2, str.tostring(sndBaseDepartureSupply), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 3, "Width pass", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 3, str.tostring(sndWidthPassDemand), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 3, str.tostring(sndWidthPassSupply), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 4, "Rejected: Fresh overlap", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 4, str.tostring(sndRejectFreshDemand), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 4, str.tostring(sndRejectFreshSupply), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 5, "Rejected: Tested overlap", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 5, str.tostring(sndRejectTestedDemand), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 5, str.tostring(sndRejectTestedSupply), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 6, "Same-bar invalidated overlap", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 6, str.tostring(sndSameBarInvalidatedDemand), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 6, str.tostring(sndSameBarInvalidatedSupply), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 7, "Accepted zones", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 7, str.tostring(sndAcceptedDemand), bgcolor = diagBody, text_color = #54D6A8, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 7, str.tostring(sndAcceptedSupply), bgcolor = diagBody, text_color = #FF9AA8, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 8, "First retests", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 8, str.tostring(sndFirstRetestDemand), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 8, str.tostring(sndFirstRetestSupply), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 9, "Invalidated zones", bgcolor = diagBody, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 9, str.tostring(sndInvalidatedDemand), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 9, str.tostring(sndInvalidatedSupply), bgcolor = diagBody, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 0, 10, "Counts: loaded chart history", bgcolor = diagHead, text_color = color.silver, text_size = size.tiny)
+        table.cell(sndDiag, 1, 10, "Cumulative", bgcolor = diagHead, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+        table.cell(sndDiag, 2, 10, "Cumulative", bgcolor = diagHead, text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+    else
+        table.clear(sndDiag, 0, 0, 2, 10)

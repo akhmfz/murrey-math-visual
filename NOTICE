@@ -1,0 +1,14 @@
+Murrey Math Visual
+Copyright (c) 2026 Akhmfz
+Licensed under the Mozilla Public License 2.0 (see LICENSE).
+
+This product includes a Pine Script port of the octave and frame calculation from
+Murrey Math Line X by EarnForex.com
+  https://github.com/EarnForex/Murrey-Math-Line-X
+  Licensed under the Apache License, Version 2.0 (see licenses/Apache-2.0.txt)
+  Original algorithm: Vladislav Goshkov (2004). EarnForex modifications (2024).
+
+Changes to the ported part: rewritten in Pine Script v6, uses completed candles only,
+adds validity checks, +-3/8 levels, and a fractal branch for prices above 250000.
+
+EarnForex does not endorse this project.
